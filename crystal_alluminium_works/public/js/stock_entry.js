@@ -17,7 +17,9 @@ function caw_se_is_material_issue(frm) {
 function caw_se_load_sheet_sizes() {
 	if (caw_se_sheet_promise) return caw_se_sheet_promise;
 	caw_se_sheet_promise = frappe.call({
-		method: 'crystal_alluminium_works.api.get_glass_sheet_configs'
+		method: 'crystal_alluminium_works.api.get_glass_sheet_configs',
+		// 1 x 1 is the Cutoffs placeholder, only offered in JC Operations.
+		args: { include_cutoff: 0 }
 	}).then(r => {
 		caw_se_sheet_map = {};
 		caw_se_sheet_sizes = [];

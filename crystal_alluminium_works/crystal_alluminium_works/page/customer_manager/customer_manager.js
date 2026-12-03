@@ -53,7 +53,7 @@ function get_customer_manager_list_columns() {
 		{ key: 'tax_id', label: 'PIN (Tax ID)' },
 		{ key: 'phone_number', label: 'Phone Number' },
 		{ key: 'account_term', label: 'Account Term' },
-		{ key: 'account_status', label: 'Status' },
+		{ key: 'account_status', label: 'Credit Status' },
 	];
 }
 
@@ -209,8 +209,10 @@ async function open_new_customer_dialog(page) {
 // anything created from now on uses the new details (api.update_customer_details).
 async function open_edit_customer_dialog(page, customer_name) {
 	let customer = await frappe.db.get_doc('Customer', customer_name);
+	let has_contacts = cm_has_account(customer_name);
 	let dialog = new frappe.ui.Dialog({
 		title: 'Edit Customer',
+		size: has_contacts ? 'large' : undefined,
 		fields: [
 			{
 				fieldtype: 'Select',
@@ -247,7 +249,11 @@ async function open_edit_customer_dialog(page, customer_name) {
 				fieldtype: 'HTML',
 				fieldname: 'note',
 				options: '<p style="font-size:12px;color:var(--text-muted);margin:4px 0 0;">Quotations, job cards and invoices already issued keep the details they were issued with. New ones use these.</p>'
-			}
+			},
+			...(has_contacts ? [
+				{ fieldtype: 'Section Break', label: 'Contacts' },
+				{ fieldtype: 'HTML', fieldname: 'contacts' }
+			] : [])
 		],
 		primary_action_label: 'Save Changes',
 		primary_action: async function (values) {
@@ -283,6 +289,7 @@ async function open_edit_customer_dialog(page, customer_name) {
 	});
 
 	dialog.show();
+	if (has_contacts) bind_edit_dialog_contacts(dialog, page, customer_name);
 }
 
 function set_customer_detail_actions(page, customer_name) {
@@ -316,16 +323,7 @@ function render_customer_list(page) {
 		has_more: false,
 	};
 	render_customer_manager_list_loading($(page.body), 'Loading customers...');
-	load_sales_person_filter(page);
 	load_customers(page, 1);
-}
-
-function load_sales_person_filter(page) {
-	frappe.db.get_list('Sales Person', { filters: { is_group: 0, enabled: 1 }, fields: ['name'], order_by: 'name asc', limit: 0 })
-		.then(rows => {
-			let $select = $(page.body).find('[data-filter="introduced_by"]');
-			(rows || []).forEach(row => $select.append(`<option value="${cm_attr(row.name)}">${cm_text(row.name)}</option>`));
-		});
 }
 
 function get_customer_manager_html() {
@@ -344,12 +342,12 @@ function get_customer_manager_html() {
 		.cm-list-toolbar .form-label { margin-bottom: 6px; display: block; }
 		.cm-list-table-wrap { margin: 0 auto; background: var(--fg-color); border: 1px solid var(--border-color); border-radius: 8px; box-shadow: var(--shadow-xs); overflow: hidden; }
 		.cm-list-table-scroller { max-height: 620px; overflow: auto; }
-		.cm-list-table { width: 100%; min-width: 800px; border-collapse: collapse; }
-		.cm-list-table thead th { position: sticky; top: 0; z-index: 1; padding: 12px 16px; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; text-align: left; letter-spacing: 0.5px; background: var(--subtle-fg); border-bottom: 1px solid var(--border-color); }
+		.cm-list-table { width: 100%; min-width: 900px; border-collapse: collapse; }
+		.cm-list-table thead th { white-space: nowrap; position: sticky; top: 0; z-index: 1; padding: 12px 16px; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; text-align: left; letter-spacing: 0.5px; background: var(--subtle-fg); border-bottom: 1px solid var(--border-color); }
 		.cm-list-table tbody tr { cursor: pointer; }
 		.cm-list-table tbody tr:not(:last-child) td { border-bottom: 1px solid var(--border-color); }
 		.cm-list-table tbody tr:hover { background: var(--subtle-fg); }
-		.cm-list-table td { padding: 12px 16px; font-size: 14px; vertical-align: middle; color: var(--text-color); }
+		.cm-list-table td { white-space: nowrap; padding: 12px 16px; font-size: 14px; vertical-align: middle; color: var(--text-color); }
 		.cm-list-pagination { padding: 16px 18px; border-top: 1px solid var(--border-color); }
 		.cm-list-pagination-bar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
 		.cm-list-pagination-meta { font-size:13px; color:var(--text-muted); }
@@ -386,7 +384,7 @@ function get_customer_manager_html() {
 		.cm-detail-table tbody tr:hover { background: var(--subtle-fg); }
 		.cm-detail-table td { padding: 12px 16px; font-size: 14px; vertical-align: middle; color: var(--text-color); }
 		.cm-invoice-row { cursor: pointer; }
-		.cm-status-pill { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+		.cm-status-pill { display: inline-block; white-space: nowrap; padding: 4px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; }
 	</style>
 
 	<div class="cm-list-page">
@@ -404,18 +402,12 @@ function get_customer_manager_html() {
 					</select>
 				</div>
 				<div class="cm-list-toolbar-group cm-list-toolbar-group--type">
-					<label class="form-label">Account Status</label>
+					<label class="form-label">Credit Status</label>
 					<select class="form-control" data-filter="account_status">
 						<option value="">All</option>
 						<option value="Active">Active</option>
 						<option value="On hold">On hold</option>
 						<option value="Pending documents">Pending documents</option>
-					</select>
-				</div>
-				<div class="cm-list-toolbar-group cm-list-toolbar-group--type">
-					<label class="form-label">Introduced By</label>
-					<select class="form-control" data-filter="introduced_by">
-						<option value="">Any sales person</option>
 					</select>
 				</div>
 				<div class="cm-list-toolbar-actions">
@@ -457,7 +449,7 @@ function bind_customer_manager_events(page) {
 		}
 	});
 
-	$(wrapper).on('change', '[data-filter="customer_type"], [data-filter="account_status"], [data-filter="introduced_by"]', function () {
+	$(wrapper).on('change', '[data-filter="customer_type"], [data-filter="account_status"]', function () {
 		load_customers(page, 1);
 	});
 
@@ -465,7 +457,6 @@ function bind_customer_manager_events(page) {
 		$(wrapper).find('[data-filter="search"]').val('');
 		$(wrapper).find('[data-filter="customer_type"]').val('invoice');
 		$(wrapper).find('[data-filter="account_status"]').val('');
-		$(wrapper).find('[data-filter="introduced_by"]').val('');
 		load_customers(page, 1);
 	});
 
@@ -558,6 +549,40 @@ function bind_customer_manager_events(page) {
 		open_account_controls_dialog(page, page.customer_manager_current_customer);
 	});
 
+	$(wrapper).on('click', '.cm-acct-apply', function () {
+		open_credit_application_dialog(page, page.customer_manager_current_customer);
+	});
+
+	// While an application is open, show where it stands: the Company Documents panel.
+	$(wrapper).on('click', '.cm-acct-approve', function () {
+		open_approve_credit_account_dialog(page, page.customer_manager_current_customer);
+	});
+
+	$(wrapper).on('click', '.cm-acct-viewapp', function () {
+		show_customer_tab(wrapper, 'documents');
+		let $tabs = $(wrapper).find('.cm-tabs')[0];
+		if ($tabs) $tabs.scrollIntoView({ behavior: 'smooth', block: 'start' });
+	});
+
+	// Pause and resume take as few steps as possible: a reason to pause, one confirmation to resume.
+	$(wrapper).on('click', '.cm-acct-hold', function () {
+		let customer_name = page.customer_manager_current_customer;
+		frappe.prompt(
+			{ fieldtype: 'Small Text', fieldname: 'hold_reason', label: 'Why is the account being put on hold?', reqd: 1 },
+			(values) => update_account_status(page, customer_name, 'On hold', values.hold_reason),
+			'Put on Hold',
+			'Put on Hold'
+		);
+	});
+
+	$(wrapper).on('click', '.cm-acct-resume', function () {
+		let customer_name = page.customer_manager_current_customer;
+		frappe.confirm(
+			'Resume this account? New job cards, releases and invoices are allowed again.',
+			() => update_account_status(page, customer_name, 'Active', '')
+		);
+	});
+
 	$(wrapper).on('click', '.cm-acct-owner', function () {
 		open_introduced_by_dialog(page, page.customer_manager_current_customer);
 	});
@@ -566,33 +591,31 @@ function bind_customer_manager_events(page) {
 		open_account_history_dialog(page.customer_manager_current_customer);
 	});
 
-	$(wrapper).on('click', '.cm-acct-approvals', function (e) {
-		e.preventDefault();
-		frappe.set_route('account-approvals');
-	});
-
-	$(wrapper).on('click', '.cm-contact-add', function () {
-		open_account_contact_dialog(page, page.customer_manager_current_customer, null);
-	});
-
-	$(wrapper).on('click', '.cm-contact-edit', function () {
-		let contact = (page.customer_manager_contacts || []).find(row => row.name === $(this).attr('data-name'));
-		open_account_contact_dialog(page, page.customer_manager_current_customer, contact);
-	});
-
-	$(wrapper).on('click', '.cm-contact-toggle', function () {
+	// Approve or reject a one-time limit / overdue override request for this customer, right here.
+	$(wrapper).on('click', '.cm-req-decide', function () {
 		let name = $(this).attr('data-name');
-		let active = cint($(this).attr('data-active'));
-		let go = () => frappe.call({
-			method: 'crystal_alluminium_works.credit_control.set_contact_active',
-			args: { contact: name, active: active },
-			freeze: true,
-		}).then(() => load_customer_contacts_panel(page, page.customer_manager_current_customer));
-		if (active) {
-			go();
-		} else {
-			frappe.confirm('Deactivate this contact? They stay on record for history but no longer receive statements or collect goods.', go);
-		}
+		let approve = cint($(this).attr('data-approve'));
+		let dialog = new frappe.ui.Dialog({
+			title: approve ? 'Approve Request' : 'Reject Request',
+			fields: [{
+				fieldtype: 'Small Text', fieldname: 'note',
+				label: approve ? 'Note (optional)' : 'Reason for rejecting', reqd: approve ? 0 : 1
+			}],
+			primary_action_label: approve ? 'Approve' : 'Reject',
+			primary_action(values) {
+				frappe.call({
+					method: 'crystal_alluminium_works.credit_control.decide_credit_approval',
+					args: { name: name, approve: approve, note: values.note || '' },
+					freeze: true,
+					callback: () => {
+						dialog.hide();
+						frappe.show_alert({ message: approve ? 'Approved' : 'Rejected', indicator: approve ? 'green' : 'orange' });
+						refresh_customer_account(page, page.customer_manager_current_customer);
+					}
+				});
+			}
+		});
+		dialog.show();
 	});
 
 	$(wrapper).on('click', '.cm-doc-apply', function () {
@@ -603,11 +626,9 @@ function bind_customer_manager_events(page) {
 		open_customer_document_upload_dialog(page, page.customer_manager_current_customer, $(this).attr('data-type'));
 	});
 
-	$(wrapper).on('click', '.cm-toggle-extra', function () {
-		let $extra = $(wrapper).find('.cm-extra-panels');
-		let show = !$extra.is(':visible');
-		$extra.toggle(show);
-		$(this).html(show ? 'Hide Company Documents &amp; Contacts' : 'Show Company Documents &amp; Contacts');
+	// Transactions and Company Documents share one area; the active tab decides which shows.
+	$(wrapper).on('click', '.cm-tab', function () {
+		show_customer_tab(wrapper, $(this).attr('data-tab'));
 	});
 
 	$(wrapper).on('click', '.cm-doc-view', function (e) {
@@ -623,16 +644,11 @@ function bind_customer_manager_events(page) {
 		frappe.call({
 			method: 'crystal_alluminium_works.customer_documents.set_original_received',
 			args: { name: $(this).attr('data-name'), received: $(this).prop('checked') ? 1 : 0 },
-		}).then(() => load_customer_documents_panel(page, page.customer_manager_current_customer));
+		}).then(() => refresh_customer_account(page, page.customer_manager_current_customer));
 	});
 
 	$(wrapper).on('click', '.cm-doc-approve-account', function () {
 		open_approve_credit_account_dialog(page, page.customer_manager_current_customer);
-	});
-
-	$(wrapper).on('change', '.cm-contacts-show-inactive', function () {
-		page.customer_manager_show_inactive_contacts = $(this).prop('checked');
-		load_customer_contacts_panel(page, page.customer_manager_current_customer);
 	});
 
 	$(wrapper).on('click', '.btn-paging', function () {
@@ -876,7 +892,6 @@ async function render_customer_detail(page, customer_name) {
 		render_customer_selected_transaction_table(page);
 		if (cm_has_account(customer_name) && !customer.is_walkin) {
 			load_customer_account_panel(page, customer.name);
-			load_customer_contacts_panel(page, customer.name);
 			if (customer.custom_customer_billing_type === 'Invoice Customer') {
 				load_customer_documents_panel(page, customer.name);
 			}
@@ -1103,16 +1118,18 @@ function get_customer_detail_html(customer, transactions) {
 
 			${cm_has_account(customer.name) && !customer.is_walkin ? `
 				<div class="cm-account-panel"></div>
-				<div style="margin:12px 0;">
-					<button class="btn btn-sm btn-default cm-toggle-extra">Show Company Documents &amp; Contacts</button>
-				</div>
-				<div class="cm-extra-panels" style="display:none;">
-					<div class="cm-documents-panel"></div>
-					<div class="cm-contacts-panel"></div>
-				</div>
 			` : ''}
 
-			${get_customer_transactions_section_html()}
+			${cm_has_account(customer.name) && !customer.is_walkin && customer.custom_customer_billing_type === 'Invoice Customer' ? `
+				<div class="cm-tabs">
+					<button type="button" class="cm-tab active" data-tab="transactions">Transactions</button>
+					<button type="button" class="cm-tab" data-tab="documents">Company Documents</button>
+				</div>
+				<div class="cm-tab-pane" data-pane="transactions">${get_customer_transactions_section_html()}</div>
+				<div class="cm-tab-pane" data-pane="documents" style="display:none;">
+					<div class="cm-documents-panel"></div>
+				</div>
+			` : get_customer_transactions_section_html()}
 		</div>
 	`;
 }
@@ -1151,6 +1168,10 @@ function get_customer_manager_style_block() {
 		.cm-detail-section { margin-bottom: 22px; }
 		.cm-detail-section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 		.cm-detail-section-title .cm-detail-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+		.cm-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border-color); margin: 16px 0; }
+		.cm-tab { background: none; border: none; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 8px 16px; font-size: 14px; font-weight: 600; color: var(--text-muted); cursor: pointer; }
+		.cm-tab:hover { color: var(--text-color); }
+		.cm-tab.active { color: var(--heading-color); border-bottom-color: var(--heading-color); }
 		.cm-detail-section-title h3 { margin: 0; font-size: 18px; font-weight: 700; color: var(--heading-color); }
 		.cm-detail-section-title span { color: var(--text-muted); font-size: 13px; }
 		.cm-detail-filter { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-right: 1.5rem; }
@@ -1165,7 +1186,7 @@ function get_customer_manager_style_block() {
 		.cm-detail-table td { padding: 12px 16px; font-size: 14px; vertical-align: middle; color: var(--text-color); }
 		.cm-transaction-row { cursor: pointer; }
 		.cm-transaction-count { color: var(--text-muted); font-size: 13px; white-space: nowrap; }
-		.cm-status-pill { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+		.cm-status-pill { display: inline-block; white-space: nowrap; padding: 4px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; }
 	</style>
 	`;
 }
@@ -1209,6 +1230,15 @@ function get_customer_combined_transactions(cash_sales, sales_invoices) {
 		});
 	})).sort((a, b) => {
 		return new Date(b.posting_date || b.creation || 0) - new Date(a.posting_date || a.creation || 0);
+	});
+}
+
+function show_customer_tab(wrapper, tab) {
+	$(wrapper).find('.cm-tab').each(function () {
+		$(this).toggleClass('active', $(this).attr('data-tab') === tab);
+	});
+	$(wrapper).find('.cm-tab-pane').each(function () {
+		$(this).toggle($(this).attr('data-pane') === tab);
 	});
 }
 
@@ -1260,6 +1290,10 @@ function get_customer_invoice_row_html(invoice) {
 	let display_status = invoice.job_card_balance_status || invoice.status;
 	let status_color = get_customer_manager_status_color(display_status);
 	let source = invoice.custom_source_quotation || 'Direct / Sales Order';
+	// The job card holds the real balance, so the invoice's own 0.00 must not contradict an
+	// Unpaid / Partly Paid status.
+	let job_card_owes = invoice.job_card_balance != null && flt(invoice.job_card_balance) > 0.005;
+	let shown_outstanding = job_card_owes ? flt(invoice.job_card_balance) : get_customer_manager_invoice_outstanding(invoice);
 
 	return `
 		<tr class="cm-transaction-row cm-invoice-row" data-name="${cm_attr(invoice.name)}" data-payment-mode="${cm_attr(invoice.payment_mode)}">
@@ -1274,7 +1308,7 @@ function get_customer_invoice_row_html(invoice) {
 			</td>
 			<td>${invoice.posting_date ? cm_text(frappe.datetime.str_to_user(invoice.posting_date)) : '-'}</td>
 			<td style="text-align:right; font-weight:600;">${format_currency(get_customer_manager_invoice_total(invoice), invoice.currency || 'KES')}</td>
-			<td style="text-align:right;">${format_currency(get_customer_manager_invoice_outstanding(invoice), invoice.currency || 'KES')}</td>
+			<td style="text-align:right;"${job_card_owes ? ' title="Balance on the job card behind this invoice"' : ''}>${format_currency(shown_outstanding, invoice.currency || 'KES')}</td>
 			<td style="text-align:center;">
 				<span class="cm-status-pill" style="background:${status_color}20; color:${status_color};">
 					${cm_text(display_status || '-')}
@@ -1526,7 +1560,6 @@ function load_customers(page, page_no) {
 	let search = ($(wrapper).find('[data-filter="search"]').val() || '').trim();
 	let customer_type = ($(wrapper).find('[data-filter="customer_type"]').val() || 'invoice').trim().toLowerCase();
 	let account_status = $(wrapper).find('[data-filter="account_status"]').val() || '';
-	let introduced_by = $(wrapper).find('[data-filter="introduced_by"]').val() || '';
 	let columns = get_customer_manager_list_columns();
 	render_customer_manager_list_loading($(wrapper), 'Loading customers...');
 
@@ -1536,7 +1569,6 @@ function load_customers(page, page_no) {
 			search: search,
 			customer_type: customer_type,
 			account_status: account_status,
-			introduced_by: introduced_by,
 			page: page_no,
 			page_length: state.page_length
 		},
@@ -1557,11 +1589,11 @@ function load_customers(page, page_no) {
 			let html = '';
 			data.forEach(d => {
 				let row_cells = [
-					`<td style="font-weight: 600;">${frappe.utils.escape_html(d.customer_name || d.name || '')}</td>`,
+					`<td style="font-weight: 600;">${frappe.utils.escape_html(d.customer_name || d.name || '')}${cint(d.pending_requests) ? ` <span class="cm-status-pill" style="background:#e74c3c1a;color:#e74c3c;">${cint(d.pending_requests)} request${cint(d.pending_requests) === 1 ? '' : 's'}</span>` : ''}</td>`,
 					`<td>${frappe.utils.escape_html(d.tax_id || '-')}</td>`,
 					`<td>${frappe.utils.escape_html(d.phone_number || '-')}</td>`,
 					`<td>${cm_text(d.account_term)}</td>`,
-					`<td>${get_account_status_pill_html(d.account_status)}</td>`,
+					`<td>${get_account_status_pill_html(d.account_status, d.status_label, CM_TONE_COLORS[d.status_tone])}</td>`,
 				];
 				if (cm_can_delete()) {
 					let deletable = cm_row_is_deletable(d);
@@ -1621,10 +1653,18 @@ const CM_ACCOUNT_STATUS_COLORS = {
 	'Pending documents': '#f39c12',
 };
 
-function get_account_status_pill_html(status) {
+const CM_TONE_COLORS = { green: '#2ecc71', red: '#e74c3c', orange: '#f39c12', blue: '#3498db', grey: '#7f8c8d' };
+
+function get_account_status_pill_html(status, label, color) {
 	status = status || 'Active';
-	let color = CM_ACCOUNT_STATUS_COLORS[status] || '#7f8c8d';
-	return `<span class="cm-status-pill" style="background:${color}1a;color:${color};">${cm_text(status)}</span>`;
+	color = color || CM_ACCOUNT_STATUS_COLORS[status] || '#7f8c8d';
+	return `<span class="cm-status-pill" style="background:${color}1a;color:${color};">${cm_text(label || status)}</span>`;
+}
+
+// The wording comes from the server (credit_control.derive_status_label), the same for this panel
+// and the customer list, so both always say the same thing. The stored status is unchanged.
+function get_account_status_display_html(a) {
+	return get_account_status_pill_html(a.status, a.status_label, CM_TONE_COLORS[a.status_tone]);
 }
 
 let cm_account_options = null;
@@ -1636,19 +1676,58 @@ async function get_cm_account_options() {
 	return cm_account_options;
 }
 
-async function load_customer_account_panel(page, customer_name) {
-	let $panel = $(page.body).find('.cm-account-panel');
-	$panel.html(`<div class="cm-detail-info" style="color:var(--text-muted);">Loading account...</div>`);
-	let r = await frappe.call({
-		method: 'crystal_alluminium_works.credit_control.get_account_summary',
-		args: { customer: customer_name },
-	});
-	if (page.customer_manager_current_customer !== customer_name) return;
-	page.customer_manager_account = r.message || {};
-	$panel.html(get_account_panel_html(page.customer_manager_account));
+// Reload the Account section and the Company Documents panel together. Anything that changes the
+// documents or the application (upload, check, resolve a PIN, apply, approve) calls this, so the
+// status, label and next button on the Account section follow straight away, without a page refresh.
+function refresh_customer_account(page, customer_name) {
+	if (window.CAWApprovalBadge) window.CAWApprovalBadge.refresh();
+	return Promise.all([
+		load_customer_account_panel(page, customer_name, true),
+		load_customer_documents_panel(page, customer_name),
+	]);
 }
 
-function get_account_panel_html(a) {
+async function load_customer_account_panel(page, customer_name, quiet) {
+	let $panel = $(page.body).find('.cm-account-panel');
+	if (!quiet) $panel.html(`<div class="cm-detail-info" style="color:var(--text-muted);">Loading account...</div>`);
+	let [r, requests] = await Promise.all([
+		frappe.call({
+			method: 'crystal_alluminium_works.credit_control.get_account_summary',
+			args: { customer: customer_name },
+		}),
+		// One-time override requests (limit / overdue) waiting on this customer; Accounts and Admin only.
+		frappe.xcall('crystal_alluminium_works.credit_control.get_credit_approvals', { status: 'Pending', customer: customer_name }).catch(() => []),
+	]);
+	if (page.customer_manager_current_customer !== customer_name) return;
+	page.customer_manager_account = r.message || {};
+	page.customer_manager_requests = requests || [];
+	$panel.html(get_account_panel_html(page.customer_manager_account, page.customer_manager_requests));
+}
+
+function get_account_requests_html(requests, currency) {
+	if (!requests || !requests.length) return '';
+	let fmt = value => format_currency(value || 0, currency);
+	return `
+		<div style="margin-top:12px;padding:12px 14px;border:1px solid var(--border-color);border-radius:8px;background:var(--subtle-fg);">
+			<div style="font-weight:600;margin-bottom:6px;">Waiting for a decision</div>
+			${requests.map(r => `
+				<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0;border-top:1px solid var(--border-color);">
+					<div style="font-size:13px;">
+						<b>${cm_text(r.checkpoint)}</b>${r.job_card ? ` · ${cm_text(r.job_card)}` : (r.quotation ? ` · ${cm_text(r.quotation)}` : '')}
+						<div style="color:var(--text-muted);font-size:12px;">
+							${r.excess ? `Over the limit by ${fmt(r.excess)}` : ''}${r.excess && r.overdue ? ' · ' : ''}${r.overdue ? `Overdue ${fmt(r.overdue)}` : ''}
+							· asked by ${cm_text(r.requested_by)}${r.reason ? ` — “${cm_text(r.reason)}”` : ''}
+						</div>
+					</div>
+					${r.can_decide ? `<div style="white-space:nowrap;">
+						<button class="btn btn-xs btn-primary cm-req-decide" data-approve="1" data-name="${cm_attr(r.name)}">Approve</button>
+						<button class="btn btn-xs btn-default cm-req-decide" data-approve="0" data-name="${cm_attr(r.name)}">Reject</button>
+					</div>` : '<span style="color:var(--text-muted);font-size:12px;">Needs an Admin</span>'}
+				</div>`).join('')}
+		</div>`;
+}
+
+function get_account_panel_html(a, requests) {
 	let fmt = value => format_currency(value || 0, a.currency);
 	let is_invoice = a.billing_type === 'Invoice Customer';
 	let used_parts = [`open job cards ${fmt(a.open_job_cards)}`];
@@ -1661,6 +1740,8 @@ function get_account_panel_html(a) {
 		: (is_invoice && (a.term || '').indexOf('On account') === 0
 			? '<span style="color:var(--orange-600);font-weight:600;">Limit not set</span> <span style="color:var(--text-muted);font-weight:400;">— nothing is checked until Accounts sets one</span>'
 			: '<span style="color:var(--text-muted);font-weight:400;">Not used on this term</span>');
+	// A reset account has no credit: what it still owes is an old debt, not credit in use.
+	let owes_old = is_invoice && !a.limit_set && (a.term || '') === 'Payment must clear';
 	let available_html = a.limit_set
 		? `<span style="color:${a.available < 0 ? 'var(--red-600)' : 'inherit'};">${fmt(a.available)}</span>`
 		: '-';
@@ -1668,21 +1749,33 @@ function get_account_panel_html(a) {
 	let overdue_html = flt(a.overdue)
 		? `<span style="color:var(--red-600);font-weight:700;">${fmt(a.overdue)}</span> <span style="font-weight:400;">(${cm_text(buckets.join(', '))})</span> — <span style="color:var(--red-600);">follow up</span>`
 		: 'Nothing overdue';
-	let status_html = get_account_status_pill_html(a.status)
+	let status_html = get_account_status_display_html(a)
 		+ (a.status === 'On hold' && a.hold_reason ? ` <span style="font-weight:400;color:var(--text-muted);">${cm_text(a.hold_reason)}</span>` : '');
-	let approvals_html = a.pending_approvals
-		? `<a href="#" class="cm-acct-approvals">${a.pending_approvals} approval request${a.pending_approvals === 1 ? '' : 's'} waiting</a>`
-		: '';
-
 	let row = (label, value) => `
 		<div>
 			<div class="cm-detail-field-label">${cm_text(label)}</div>
 			<div class="cm-detail-field-value">${value}</div>
 		</div>`;
 
+	// The first button is the next step for this account: Apply for Credit Account, then (while the
+	// application is open) a way back to it, then Edit Account Controls once it is approved.
 	let buttons = [];
-	if (a.can_edit_controls) buttons.push('<button class="btn btn-xs btn-primary cm-acct-edit">Edit Account Controls</button>');
-	if (a.can_change_introduced_by) buttons.push(`<button class="btn btn-xs btn-default cm-acct-owner">${a.introduced_by ? 'Change Sales Person' : 'Set Sales Person'}</button>`);
+	if (a.awaiting_admin && a.can_approve_account) {
+		buttons.push('<button class="btn btn-xs btn-primary cm-acct-approve">Approve Credit Account</button>');
+	} else if (a.can_apply_credit) {
+		buttons.push('<button class="btn btn-xs btn-primary cm-acct-apply">Apply for Credit Account</button>');
+	} else if (a.application_pending && a.documents_complete && a.can_approve_account) {
+		buttons.push('<button class="btn btn-xs btn-primary cm-acct-approve">Approve Credit Account</button>');
+	} else if (a.application_pending) {
+		buttons.push(`<button class="btn btn-xs btn-primary cm-acct-viewapp">${a.documents_complete ? 'Awaiting Admin Approval' : 'Credit Application in Progress'}</button>`);
+	} else if (a.can_edit_controls) {
+		buttons.push('<button class="btn btn-xs btn-primary cm-acct-edit">Edit Account Controls</button>');
+	}
+	if (a.can_manage_hold) {
+		buttons.push(a.status === 'On hold'
+			? '<button class="btn btn-xs btn-default cm-acct-resume">Resume</button>'
+			: '<button class="btn btn-xs btn-default cm-acct-hold">Put on Hold</button>');
+	}
 	buttons.push('<button class="btn btn-xs btn-default cm-acct-history">History</button>');
 
 	return `
@@ -1695,15 +1788,31 @@ function get_account_panel_html(a) {
 				<div class="cm-detail-info-grid">
 					${row('Account Term', cm_text(a.term))}
 					${row('Account Limit', limit_html)}
-					${row('Used', `${fmt(a.used)} <div style="font-weight:400;font-size:12px;color:var(--text-muted);">${cm_text(used_parts.join(' + '))}</div>`)}
+					${row(owes_old ? 'Owed' : 'Used', `${fmt(a.used)} <div style="font-weight:400;font-size:12px;color:var(--text-muted);">${cm_text(used_parts.join(' + '))}</div>`)}
 					${row('Available', available_html)}
-					${row('Overdue', overdue_html)}
-					${row('Status', status_html)}
+					${row(owes_old ? 'Overdue (from earlier credit)' : 'Overdue', overdue_html)}
+					${row('Credit Status', status_html)}
 					${row('Introduced By', cm_text(a.introduced_by))}
-					${approvals_html ? row('Approvals', approvals_html) : ''}
 				</div>
+				${get_account_requests_html(requests, a.currency)}
 			</div>
 		</div>`;
+}
+
+async function update_account_status(page, customer_name, status, hold_reason) {
+	let r = await frappe.call({
+		method: 'crystal_alluminium_works.credit_control.update_account_controls',
+		args: {
+			customer: customer_name,
+			status: status,
+			hold_reason: hold_reason || '',
+			reason: status === 'On hold' ? hold_reason : 'Resumed from hold'
+		},
+		freeze: true,
+	});
+	page.customer_manager_account = r.message || {};
+	$(page.body).find('.cm-account-panel').html(get_account_panel_html(page.customer_manager_account));
+	frappe.show_alert({ message: status === 'On hold' ? 'Account put on hold' : 'Account resumed', indicator: status === 'On hold' ? 'orange' : 'green' });
 }
 
 async function open_account_controls_dialog(page, customer_name) {
@@ -1713,22 +1822,16 @@ async function open_account_controls_dialog(page, customer_name) {
 	let dialog = new frappe.ui.Dialog({
 		title: 'Edit Account Controls',
 		fields: [
-			{
-				fieldtype: 'Select',
-				fieldname: 'term',
-				label: 'Account Term',
-				options: (options.terms || []).join('\n'),
-				default: a.term,
-				reqd: 1,
-				read_only: is_invoice ? 0 : 1,
+			...CAWTerms.fields('term', options.terms, a.term, {
+				read_only: !is_invoice,
 				description: is_invoice ? 'Drives invoice due dates and when goods may be released.' : 'Cash customers always pay on Payment must clear.'
-			},
+			}),
 			{
 				fieldtype: 'Currency',
 				fieldname: 'limit',
 				label: 'Account Limit',
 				default: a.limit || 0,
-				depends_on: "eval:(doc.term || '').indexOf('On account') === 0",
+				depends_on: "eval:doc.term && doc.term !== 'Payment must clear' && doc.term !== 'Current cheque'",
 				description: 'Most this customer may owe. 0 = not set (nothing is checked).'
 			},
 			{ fieldtype: 'Select', fieldname: 'status', label: 'Account Status', options: (options.statuses || []).join('\n'), default: a.status, reqd: 1 },
@@ -1744,13 +1847,15 @@ async function open_account_controls_dialog(page, customer_name) {
 		],
 		primary_action_label: 'Save',
 		primary_action: async function (values) {
+			let term = CAWTerms.resolve(values, 'term');
+			if (term === null) return;
 			dialog.disable_primary_action();
 			try {
 				let r = await frappe.call({
 					method: 'crystal_alluminium_works.credit_control.update_account_controls',
 					args: {
 						customer: customer_name,
-						term: values.term,
+						term: term,
 						limit: values.limit || 0,
 						status: values.status,
 						hold_reason: values.hold_reason || '',
@@ -1834,18 +1939,20 @@ async function open_account_history_dialog(customer_name) {
 	dialog.show();
 }
 
-async function load_customer_contacts_panel(page, customer_name) {
-	let $panel = $(page.body).find('.cm-contacts-panel');
+// Contacts live in the Edit Customer dialog (the people who order, pay and collect for the account).
+// The list loads when the dialog opens and reloads after each add, edit or (de)activation.
+async function load_edit_dialog_contacts(dialog, customer_name) {
+	let $box = dialog.get_field('contacts').$wrapper;
+	let show_inactive = !!dialog._show_inactive_contacts;
 	let r = await frappe.call({
 		method: 'crystal_alluminium_works.credit_control.get_account_contacts',
-		args: { customer: customer_name, include_inactive: page.customer_manager_show_inactive_contacts ? 1 : 0 },
+		args: { customer: customer_name, include_inactive: show_inactive ? 1 : 0 },
 	});
-	if (page.customer_manager_current_customer !== customer_name) return;
-	page.customer_manager_contacts = r.message || [];
-	$panel.html(get_contacts_panel_html(page.customer_manager_contacts, !!page.customer_manager_show_inactive_contacts));
+	dialog._contacts = r.message || [];
+	$box.html(get_contacts_modal_html(dialog._contacts, show_inactive));
 }
 
-function get_contacts_panel_html(contacts, show_inactive) {
+function get_contacts_modal_html(contacts, show_inactive) {
 	let can_edit = frappe.model.can_write('Contact');
 	let rows = contacts.length
 		? contacts.map(c => {
@@ -1854,41 +1961,62 @@ function get_contacts_panel_html(contacts, show_inactive) {
 			if (c.custom_receives_statements) flags.push('Receives statements');
 			if (!c.custom_contact_active) flags.push('Inactive');
 			let actions = can_edit ? `
-				<button class="btn btn-xs btn-default cm-contact-edit" data-name="${cm_attr(c.name)}">Edit</button>
-				<button class="btn btn-xs btn-default cm-contact-toggle" data-name="${cm_attr(c.name)}" data-active="${c.custom_contact_active ? 0 : 1}">${c.custom_contact_active ? 'Deactivate' : 'Reactivate'}</button>` : '';
+				<button type="button" class="btn btn-xs btn-default cm-contact-edit" data-name="${cm_attr(c.name)}">Edit</button>
+				<button type="button" class="btn btn-xs btn-default cm-contact-toggle" data-name="${cm_attr(c.name)}" data-active="${c.custom_contact_active ? 0 : 1}">${c.custom_contact_active ? 'Deactivate' : 'Reactivate'}</button>` : '';
 			return `
 				<tr style="${c.custom_contact_active ? '' : 'opacity:0.55;'}">
-					<td style="font-weight:600;">${cm_text(c.full_name)}</td>
+					<td style="font-weight:600;">${cm_text(c.full_name)}${flags.length ? `<div style="font-weight:400;font-size:11px;color:var(--text-muted);">${cm_text(flags.join(' · '))}</div>` : ''}</td>
 					<td>${cm_text(c.custom_account_role)}</td>
 					<td>${cm_text(c.mobile_no || c.phone)}</td>
 					<td>${cm_text(c.email_id)}</td>
-					<td>${cm_text(c.custom_id_number)}</td>
-					<td>${cm_text(flags.join(' · '))}</td>
 					<td style="text-align:right;white-space:nowrap;">${actions}</td>
 				</tr>`;
 		}).join('')
-		: '<tr><td colspan="7" style="padding:18px;text-align:center;color:var(--text-muted);">No contacts yet. Add the people who order, pay and collect for this account.</td></tr>';
+		: '<tr><td colspan="5" style="padding:14px;text-align:center;color:var(--text-muted);">No contacts yet. Add the people who order, pay and collect for this account.</td></tr>';
 	return `
-		<div class="cm-detail-section">
-			<div class="cm-detail-section-title">
-				<h3>Contacts</h3>
-				<div class="cm-detail-actions" style="align-items:center;">
-					<label style="margin:0;font-size:13px;font-weight:400;"><input type="checkbox" class="cm-contacts-show-inactive" ${show_inactive ? 'checked' : ''}> Show inactive</label>
-					${can_edit ? '<button class="btn btn-xs btn-primary cm-contact-add">Add Contact</button>' : ''}
-				</div>
-			</div>
-			<div class="cm-detail-table-wrap">
-				<div class="cm-detail-table-scroller">
-					<table class="cm-detail-table">
-						<thead><tr><th>Name</th><th>Role</th><th>Phone</th><th>Email</th><th>ID Number</th><th></th><th></th></tr></thead>
-						<tbody>${rows}</tbody>
-					</table>
-				</div>
-			</div>
+		<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+			<label style="margin:0;font-size:13px;font-weight:400;"><input type="checkbox" class="cm-contacts-show-inactive" ${show_inactive ? 'checked' : ''}> Show inactive</label>
+			${can_edit ? '<button type="button" class="btn btn-xs btn-primary cm-contact-add">Add Contact</button>' : ''}
+		</div>
+		<div style="overflow-x:auto;">
+			<table class="table table-bordered table-sm" style="margin:0;">
+				<thead><tr><th>Name</th><th>Role</th><th>Phone</th><th>Email</th><th></th></tr></thead>
+				<tbody>${rows}</tbody>
+			</table>
 		</div>`;
 }
 
-async function open_account_contact_dialog(page, customer_name, contact) {
+// Wires the Contacts list inside the Edit Customer dialog; each action reloads just that list.
+function bind_edit_dialog_contacts(dialog, page, customer_name) {
+	let reload = () => load_edit_dialog_contacts(dialog, customer_name);
+	let $w = dialog.$wrapper;
+	$w.on('click', '.cm-contact-add', () => open_account_contact_dialog(page, customer_name, null, reload));
+	$w.on('click', '.cm-contact-edit', function () {
+		let contact = (dialog._contacts || []).find(row => row.name === $(this).attr('data-name'));
+		open_account_contact_dialog(page, customer_name, contact, reload);
+	});
+	$w.on('click', '.cm-contact-toggle', function () {
+		let name = $(this).attr('data-name');
+		let active = cint($(this).attr('data-active'));
+		let go = () => frappe.call({
+			method: 'crystal_alluminium_works.credit_control.set_contact_active',
+			args: { contact: name, active: active },
+			freeze: true,
+		}).then(reload);
+		if (active) {
+			go();
+		} else {
+			frappe.confirm('Deactivate this contact? They stay on record for history but no longer receive statements or collect goods.', go);
+		}
+	});
+	$w.on('change', '.cm-contacts-show-inactive', function () {
+		dialog._show_inactive_contacts = $(this).prop('checked');
+		reload();
+	});
+	reload();
+}
+
+async function open_account_contact_dialog(page, customer_name, contact, on_saved) {
 	let options = await get_cm_account_options();
 	contact = contact || {};
 	let dialog = new frappe.ui.Dialog({
@@ -1939,7 +2067,7 @@ async function open_account_contact_dialog(page, customer_name, contact) {
 					freeze: true,
 				});
 				dialog.hide();
-				load_customer_contacts_panel(page, customer_name);
+				if (typeof on_saved === 'function') on_saved();
 			} finally {
 				dialog.enable_primary_action();
 			}
@@ -1961,28 +2089,7 @@ const CM_DOCUMENT_STATUS_COLORS = {
 // View shows the file in a dialog instead of leaving the page. Browsers can display PDFs and
 // images; anything else (Word, Excel...) can only be downloaded, so say so and offer that.
 function open_customer_document_preview(file_url, title) {
-	let ext = (file_url.split('?')[0].split('.').pop() || '').toLowerCase();
-	let url = encodeURI(decodeURI(file_url));
-	let body;
-	if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)) {
-		body = `<img src="${cm_attr(url)}" style="max-width:100%;max-height:75vh;display:block;margin:0 auto;">`;
-	} else if (ext === 'pdf') {
-		body = `<iframe src="${cm_attr(url)}" style="width:100%;height:75vh;border:0;"></iframe>`;
-	} else {
-		body = `<p style="padding:24px 0;text-align:center;color:var(--text-muted);">
-			A <b>.${cm_text(ext || 'unknown')}</b> file can't be previewed in the browser.<br>
-			Ask the uploader for a PDF or photo, or download it to open it.</p>`;
-	}
-	let dialog = new frappe.ui.Dialog({
-		title: title || 'Document',
-		size: 'extra-large',
-		fields: [{ fieldtype: 'HTML', fieldname: 'preview', options: body }],
-		primary_action_label: 'Download',
-		primary_action: function () {
-			window.open(url, '_blank');
-		}
-	});
-	dialog.show();
+	CAWDocViewer.open(file_url, title);
 }
 
 async function load_customer_documents_panel(page, customer_name) {
@@ -2016,7 +2123,7 @@ function get_documents_panel_html(d) {
 			actions.push(`<button class="btn btn-xs btn-default cm-doc-upload" data-type="${cm_attr(row.document_type)}">${doc ? 'Replace' : 'Upload'}</button>`);
 		}
 		if (doc && d.can_check && doc.status === 'Pending review') {
-			actions.push(`<button class="btn btn-xs btn-primary cm-doc-review" data-name="${cm_attr(doc.name)}" data-approve="1">Check OK</button>`);
+			actions.push(`<button class="btn btn-xs btn-primary cm-doc-review" data-name="${cm_attr(doc.name)}" data-approve="1">Approve</button>`);
 			actions.push(`<button class="btn btn-xs btn-default cm-doc-review" data-name="${cm_attr(doc.name)}" data-approve="0">Reject</button>`);
 		}
 		let details = [];
@@ -2072,19 +2179,20 @@ function open_credit_application_dialog(page, customer_name) {
 				fieldtype: 'HTML',
 				options: `<p class="text-muted">The account moves to <b>Pending documents</b> and trades on <b>Payment must clear</b>${a.term && a.term !== 'Payment must clear' ? ` (instead of ${frappe.utils.escape_html(a.term)})` : ''} until an Admin approves it. Documents are due within ${cint(d.deadline_days) || 7} days.</p>`
 			},
-			{ fieldtype: 'Select', fieldname: 'requested_term', label: 'Requested Term', options: [''].concat(d.terms || []).join('\n'), reqd: 1 },
+			...CAWTerms.fields('requested_term', d.terms, '', { label: 'Requested Term', blank: true }),
 			{ fieldtype: 'Currency', fieldname: 'requested_limit', label: 'Requested Limit', reqd: 1 }
 		],
 		primary_action_label: 'Open Application',
 		primary_action(values) {
+			let requested_term = CAWTerms.resolve(values, 'requested_term');
+			if (requested_term === null) return;
 			frappe.call({
 				method: 'crystal_alluminium_works.customer_documents.start_credit_application',
-				args: { customer: customer_name, requested_term: values.requested_term, requested_limit: values.requested_limit },
+				args: { customer: customer_name, requested_term: requested_term, requested_limit: values.requested_limit },
 				freeze: true,
 				callback: () => {
 					dialog.hide();
-					load_customer_account_panel(page, customer_name);
-					load_customer_documents_panel(page, customer_name);
+					refresh_customer_account(page, customer_name);
 				}
 			});
 		}
@@ -2124,7 +2232,7 @@ function open_customer_document_upload_dialog(page, customer_name, document_type
 				freeze: true,
 				callback: () => {
 					dialog.hide();
-					load_customer_documents_panel(page, customer_name);
+					refresh_customer_account(page, customer_name);
 				}
 			});
 		}
@@ -2137,9 +2245,19 @@ function open_customer_document_review_dialog(page, name, approve) {
 		method: 'crystal_alluminium_works.customer_documents.review_customer_document',
 		args: { name: name, approve: approve, reason: reason || '' },
 		freeze: true,
-	}).then(() => load_customer_documents_panel(page, page.customer_manager_current_customer));
+	}).then(() => refresh_customer_account(page, page.customer_manager_current_customer));
 	if (approve) {
-		go();
+		// A KRA PIN certificate whose PIN differs from the account's gets a way to fix it here,
+		// instead of an error that sends Accounts off to find the right screen.
+		frappe.call({
+			method: 'crystal_alluminium_works.customer_documents.check_certificate_pin',
+			args: { name: name },
+			freeze: true,
+		}).then(r => {
+			let check = r.message || {};
+			if (check.match) go();
+			else open_pin_mismatch_dialog(page, name, check);
+		});
 		return;
 	}
 	frappe.prompt(
@@ -2150,27 +2268,82 @@ function open_customer_document_review_dialog(page, name, approve) {
 	);
 }
 
+function open_pin_mismatch_dialog(page, name, check) {
+	let esc = frappe.utils.escape_html;
+	let cert = check.certificate_pin || '';
+	let acct = check.account_pin || '';
+	let dialog = new frappe.ui.Dialog({
+		title: 'KRA PIN does not match',
+		fields: [
+			{
+				fieldtype: 'HTML',
+				options: `<div class="alert alert-warning" style="margin-bottom:8px;">
+					<div>PIN on the certificate: <b>${esc(cert) || 'none'}</b></div>
+					<div>PIN on the account: <b>${esc(acct) || 'none'}</b></div>
+				</div>
+				<p class="text-muted">Open the uploaded certificate and compare, then choose what is wrong.</p>`
+			},
+			{
+				fieldtype: 'Select', fieldname: 'resolution', label: 'What is wrong?', reqd: 1,
+				options: [
+					{ value: 'certificate', label: 'The PIN was typed wrongly when the certificate was uploaded' },
+					{ value: 'account', label: `The account has the wrong PIN — use ${cert || 'the certificate PIN'} on the account` },
+					{ value: 'reject', label: 'The certificate is the wrong one — reject it' },
+				],
+				default: 'certificate',
+			},
+			{
+				fieldtype: 'Data', fieldname: 'pin', label: 'PIN printed on the certificate',
+				depends_on: 'eval:doc.resolution=="certificate"', mandatory_depends_on: 'eval:doc.resolution=="certificate"',
+				default: cert,
+			},
+			{
+				fieldtype: 'Small Text', fieldname: 'reason', label: 'Reason (Sales will see this)',
+				depends_on: 'eval:doc.resolution=="reject"', mandatory_depends_on: 'eval:doc.resolution=="reject"',
+				default: `The PIN on the certificate (${cert || 'none'}) does not match the PIN on the account (${acct || 'none'}). Please upload the correct certificate.`,
+			},
+		],
+		primary_action_label: 'Resolve',
+		primary_action(values) {
+			frappe.call({
+				method: 'crystal_alluminium_works.customer_documents.resolve_pin_mismatch',
+				args: { name: name, resolution: values.resolution, pin: values.pin || '', reason: values.reason || '' },
+				freeze: true,
+			}).then(() => {
+				dialog.hide();
+				frappe.show_alert({
+					message: values.resolution === 'reject' ? 'Certificate rejected' : 'PIN fixed and certificate checked',
+					indicator: 'green'
+				});
+				refresh_customer_account(page, page.customer_manager_current_customer);
+			});
+		}
+	});
+	dialog.show();
+}
+
 function open_approve_credit_account_dialog(page, customer_name) {
 	let d = page.customer_manager_documents || {};
 	let dialog = new frappe.ui.Dialog({
 		title: 'Approve Credit Account',
 		fields: [
 			{ fieldtype: 'HTML', options: '<p class="text-muted">Every required document has been checked by Accounts. Set the term and limit the account opens on.</p>' },
-			{ fieldtype: 'Select', fieldname: 'term', label: 'Account Term', options: (d.terms || []).join('\n'), default: d.requested_term || '', reqd: 1 },
+			...CAWTerms.fields('term', d.terms, d.requested_term || '', {}),
 			{ fieldtype: 'Currency', fieldname: 'limit', label: 'Account Limit', default: d.requested_limit || 0, reqd: 1 },
 			{ fieldtype: 'Small Text', fieldname: 'reason', label: 'Note for the account history' }
 		],
 		primary_action_label: 'Approve',
 		primary_action(values) {
+			let term = CAWTerms.resolve(values, 'term');
+			if (term === null) return;
 			frappe.call({
 				method: 'crystal_alluminium_works.customer_documents.approve_credit_account',
-				args: { customer: customer_name, term: values.term, limit: values.limit, reason: values.reason || '' },
+				args: { customer: customer_name, term: term, limit: values.limit, reason: values.reason || '' },
 				freeze: true,
 				callback: () => {
 					dialog.hide();
 					frappe.show_alert({ message: 'Credit account approved', indicator: 'green' });
-					load_customer_account_panel(page, customer_name);
-					load_customer_documents_panel(page, customer_name);
+					refresh_customer_account(page, customer_name);
 				}
 			});
 		}

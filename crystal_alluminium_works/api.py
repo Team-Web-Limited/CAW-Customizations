@@ -1016,11 +1016,35 @@ def _consumed_sheet_row(sheet, default_item=None):
     }
 
 
+def _is_toughened_piece_entry(sheet, default_item=None):
+    """A JC Operations entry for toughened glass, which is received and sold by the piece, not
+    in sheet sizes: no size, just pcs. Decided by the consumed item being Toughened, so an
+    ordinary glass entry that is missing its size is still treated as incomplete."""
+    if _is_cutoff_sheet(sheet) or (sheet.get("size") or "").strip():
+        return False
+    item = sheet.get("item_consumed") or default_item
+    return bool(item) and frappe.get_cached_value("Item", item, "custom_glass_type") == "Toughened"
+
+
+def _consumed_sheet_qty(sheet, configs, default_item=None):
+    """Stock quantity one JC Operations entry takes out: sft per sheet x pcs for sized glass, and
+    the piece count itself for toughened glass (its stock is held in pieces). Cutoffs and
+    anything with neither a known size nor a toughened item take nothing."""
+    pcs = frappe.utils.flt(sheet.get("pcs"))
+    if _is_toughened_piece_entry(sheet, default_item):
+        return pcs
+    size = sheet.get("size")
+    sft_per_sheet = next((frappe.utils.flt(c.get("sft")) for c in configs if c.get("size") == size), 0)
+    return sft_per_sheet * pcs
+
+
 def _format_consumed_sheet(sheet):
     """Human-readable label for one JC Operations sheet entry, used in the
     Stock Deduction preview/history tables."""
     if _is_cutoff_sheet(sheet):
         return "Cutoffs"
+    if not (sheet.get("size") or "").strip():
+        return f"{frappe.utils.flt(sheet.get('pcs')):.0f} pcs"
     return f"{sheet.get('size')} ({frappe.utils.flt(sheet.get('pcs')):.0f} pcs)"
 
 
@@ -1786,6 +1810,7 @@ def _attach_job_card_balance_status(rows):
     for row in rows:
         job_card = job_cards_by_quotation.get(row.get("custom_source_quotation"))
         row["job_card_balance_status"] = _get_job_card_balance_status(job_card)
+        row["job_card_balance"] = _settled_balance(job_card.balance_amount) if job_card else None
 
 
 @frappe.whitelist()
@@ -2052,7 +2077,9 @@ def get_customer_manager_customers(search=None, customer_type="all", page=1, pag
             COALESCE(NULLIF(TRIM(mobile_no), ''), '') AS phone_number,
             custom_customer_billing_type AS customer_type,
             custom_account_term AS account_term,
+            custom_account_limit AS account_limit,
             IFNULL(custom_account_status, 'Active') AS account_status,
+            (SELECT COUNT(*) FROM `tabCAW Credit Approval` ca WHERE ca.customer = `tabCustomer`.name AND ca.status = 'Pending') AS pending_requests,
             custom_introduced_by AS introduced_by,
             creation,
             0 AS is_walkin
@@ -2070,7 +2097,9 @@ def get_customer_manager_customers(search=None, customer_type="all", page=1, pag
             IFNULL(TRIM(custom_customer_phone), '') AS phone_number,
             'Cash Customer' AS customer_type,
             'Payment must clear' AS account_term,
+            0 AS account_limit,
             'Active' AS account_status,
+            0 AS pending_requests,
             NULL AS introduced_by,
             MAX(creation) AS creation,
             1 AS is_walkin
@@ -2089,6 +2118,27 @@ def get_customer_manager_customers(search=None, customer_type="all", page=1, pag
         params,
         as_dict=True,
     )
+
+    # The status wording comes from the account itself (credit_control.derive_status_label): an
+    # application whose documents are all checked reads "Pending approval", not "Pending documents".
+    from crystal_alluminium_works.credit_control import STATUS_PENDING_DOCUMENTS, derive_status_label, get_exposure
+    from crystal_alluminium_works.customer_documents import missing_documents
+
+    for row in rows[:page_length]:
+        documents_complete = None
+        if not row.get("is_walkin") and row.get("account_status") == STATUS_PENDING_DOCUMENTS:
+            documents_complete = not missing_documents(frappe.get_doc("Customer", row["name"]))
+        overdue = 0
+        if (not row.get("is_walkin") and row.get("account_status") == "Active"
+                and row.get("customer_type") == "Invoice Customer"
+                and (row.get("account_term") or "Payment must clear") == "Payment must clear"
+                and not flt(row.get("account_limit"))):
+            # A reset account can still owe from when it was on credit; say so.
+            overdue = get_exposure(row["name"]).get("overdue")
+        row["status_label"], row["status_tone"] = derive_status_label(
+            row.get("account_status"), row.get("customer_type"), row.get("account_term"),
+            row.get("account_limit"), documents_complete, overdue,
+        )
 
     return {
         "rows": rows[:page_length],
@@ -2846,9 +2896,10 @@ def set_quotation_bill_to(quotation, bill_to_name=None, bill_to_pin=None, bill_t
     falls back to the contact's. The walk-in's identity fields, deposits and payments are left as
     they are. Blank name and PIN bill the walk-in again.
 
-    register_invoice_customer also registers the organisation as an Invoice Customer for future
-    quotations (or converts a Cash Customer already holding this KRA PIN); the current quotation
-    stays a cash sale."""
+    This touches this quotation only. It never registers the organisation or converts the walk-in,
+    so the same person can be billed to a different organisation on each quotation. Turning a
+    customer into an Invoice Customer is Customer Manager's Convert to Invoice Customer.
+    register_invoice_customer is accepted and ignored, for pages still open from before."""
     from crystal_alluminium_works.customer_handler import normalize_kra_pin
 
     quotation_doc = frappe.get_doc("Quotation", quotation)
@@ -2862,24 +2913,6 @@ def set_quotation_bill_to(quotation, bill_to_name=None, bill_to_pin=None, bill_t
     bill_to_pin = normalize_kra_pin(bill_to_pin)
     if bill_to_name and not bill_to_pin:
         frappe.throw("The organisation's KRA PIN is required.")
-
-    # A first-time customer (only drafts, nothing paid or started) asked to be registered starts
-    # straight on invoice terms: the customer-level conversion moves their drafts to the
-    # organisation instead of billing this one to it as a cash sale.
-    if bill_to_name and frappe.utils.cint(register_invoice_customer):
-        if quotation_doc.party_name == SHARED_CASH_CUSTOMER_NAME:
-            customer_key = _walkin_customer_key(quotation_doc.get("custom_customer_name"), quotation_doc.get("custom_customer_phone"))
-        else:
-            customer_key = quotation_doc.party_name
-        walkin = _parse_walkin_customer_key(customer_key)
-        candidates = [
-            q for q in (frappe.get_doc("Quotation", n) for n in _customer_manager_quotation_names(customer_key))
-            if q.docstatus != 2 and _is_cash_quotation(q)
-        ]
-        if _customer_has_only_drafts(customer_key, walkin, candidates):
-            return convert_customer_to_organisation(
-                customer_key, bill_to_name, bill_to_pin, bill_to_phone, contact_name, contact_phone,
-            )
 
     if bill_to_name:
         contact_name = " ".join((contact_name or "").split()) or (quotation_doc.get("custom_customer_name") or "").strip()
@@ -2895,10 +2928,7 @@ def set_quotation_bill_to(quotation, bill_to_name=None, bill_to_pin=None, bill_t
         "custom_contact_phone": contact_phone,
     })
 
-    registered = None
-    if bill_to_name and frappe.utils.cint(register_invoice_customer):
-        registered = _register_bill_to_invoice_customer(bill_to_name, bill_to_pin, bill_to_phone)
-    return {"bill_to_name": bill_to_name, "bill_to_pin": bill_to_pin, "registered": registered}
+    return {"bill_to_name": bill_to_name, "bill_to_pin": bill_to_pin}
 
 
 def _add_customer_contact_note(customer, contact_name, contact_phone):
@@ -3860,11 +3890,9 @@ def get_job_card_detail(name):
                     sft_release_qty = 0
                     sheets_str = ", ".join([_format_consumed_sheet(s) for s in itm_sheets])
                     for sheet in itm_sheets:
-                        size = sheet.get("size")
-                        pcs = frappe.utils.flt(sheet.get("pcs"))
-                        sft_per_sheet = next((frappe.utils.flt(c.get("sft")) for c in configs if c.get("size") == size), 0)
-                        sft_release_qty += sft_per_sheet * pcs
-                    
+                        sft_release_qty += _consumed_sheet_qty(sheet, configs, itm)
+                    is_piece_item = any(_is_toughened_piece_entry(s, itm) for s in itm_sheets)
+
                     stock_deductions.append({
                         "name": repack_entry_name,
                         "posting_date": repack_posting_date,
@@ -3874,7 +3902,7 @@ def get_job_card_detail(name):
                         "quotation_item_name": item.item_name or item.item_code,
                         "item_code": itm,
                         "qty": sft_release_qty,
-                        "uom": "SFT",
+                        "uom": "Pcs" if is_piece_item else "SFT",
                         "sheets_consumed": sheets_str,
                         "sheets": [_consumed_sheet_row(s, itm) for s in itm_sheets],
                         "status": "Deducted" if repack_entry_name else "Saved",
@@ -4916,8 +4944,10 @@ def _rows_pending_jc_operations(job_card, quotation=None):
             continue
         if not _row_needs_jc_operations(row):
             continue
+        # Toughened glass is logged by pieces, so its entry has no size by design.
         configured = any(
-            sheet.get("item_consumed") and sheet.get("size")
+            sheet.get("item_consumed")
+            and (sheet.get("size") or _is_toughened_piece_entry(sheet, row.item_code))
             and (_is_cutoff_sheet(sheet) or frappe.utils.flt(sheet.get("pcs")) > 0)
             for sheet in consumption.get(row.name, [])
         )
@@ -5375,10 +5405,7 @@ def _record_job_card_item_releases(job_card, invoice, rows_by_name, released_qty
                 for itm, itm_sheets in sheets_by_item.items():
                     sft_release_qty = 0
                     for sheet in itm_sheets:
-                        size = sheet.get("size")
-                        pcs = flt(sheet.get("pcs"))
-                        sft_per_sheet = next((flt(c.get("sft")) for c in configs if c.get("size") == size), 0)
-                        sft_release_qty += sft_per_sheet * pcs
+                        sft_release_qty += _consumed_sheet_qty(sheet, configs, itm)
 
                     if sft_release_qty > 0.0001:
                         _create_glass_deduction_stock_entry(
@@ -8619,7 +8646,15 @@ def save_dimension_intervals(intervals, interval_set=None):
 
 
 @frappe.whitelist()
-def get_glass_sheet_configs(glass_type=None):
+def get_glass_sheet_configs(glass_type=None, include_cutoff=1):
+    """The glass sheet sizes. `include_cutoff` keeps the 1 x 1 Cutoffs placeholder, which only
+    JC Operations (and the size manager) should offer — every other dropdown passes 0. Server
+    callers keep the default: their sft lookups must still resolve a recorded 1 x 1 row."""
+    if not frappe.utils.cint(include_cutoff):
+        return [
+            row for row in get_glass_sheet_configs(glass_type)
+            if str(row.get("size") or "").replace(" ", "").lower() != CUTOFF_SHEET_SIZE.replace(" ", "")
+        ]
     _ensure_glass_sheet_config_storage()
     shared_glass_type = _get_shared_glass_sheet_type()
     _ensure_fixed_glass_sheet_size(shared_glass_type)
@@ -8810,7 +8845,7 @@ def get_all_glass_items():
     items = frappe.get_all(
         "Item",
         filters={"item_group": "Glass", "custom_glass_type": ["!=", "Laminated"]},
-        fields=["name", "item_code", "item_name", "stock_uom"],
+        fields=["name", "item_code", "item_name", "stock_uom", "custom_glass_type"],
     )
     service_keywords = ["Polishing", "Drilling", "Sandblasting", "Hole", "Notching", "Notch"]
     return [i for i in items if not any(k in (i.item_name or "") for k in service_keywords)]
@@ -10527,9 +10562,16 @@ def get_payment_correction_eligibility(payment, action="correct"):
             "ledger cannot be reposted — ask Accounts to adjust the Payment Entry directly."
         )
 
+    # Kept apart from the reasons above: a job card that has released items, consumed stock or been
+    # invoiced blocks anything that moves money on it, but not a date-only change — the amount and
+    # allocations stay as they are, so nothing the job card has already done is affected.
+    # `can_change_date` is what the Correct dialog uses to fall back to date-only mode.
     job_cards = sorted(_payment_job_cards(doc))
+    job_card_reasons = []
     for job_card_name in job_cards:
-        reasons.extend(_job_card_correction_block_reasons(job_card_name, warnings))
+        job_card_reasons.extend(_job_card_correction_block_reasons(job_card_name, warnings))
+    can_change_date = not reasons
+    reasons.extend(job_card_reasons)
 
     min_amount = _correction_allocation_floor(doc)
     unallocated = _round_job_card_amount(
@@ -10544,6 +10586,7 @@ def get_payment_correction_eligibility(payment, action="correct"):
     reasons = list(dict.fromkeys(reasons))
     return {
         "can_correct": not reasons,
+        "can_change_date": can_change_date,
         "reasons": reasons,
         "warnings": list(dict.fromkeys(warnings)),
         "min_amount": min_amount,
@@ -10711,7 +10754,7 @@ def _carry_over_correction_allocations(original, new_amount):
 
 
 @frappe.whitelist()
-def correct_payment(payment, amount, payment_method, deposit_to, reason, reference=None):
+def correct_payment(payment, amount, payment_method, deposit_to, reason, reference=None, date=None):
     """Correct a mis-keyed payment by reverse-and-replace.
 
     The original Payments row is never edited. It is flagged is_corrected and its Payment Entry
@@ -10719,9 +10762,14 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
     posts its own Payment Entry. Both rows stay on file, linked in each direction, so the Payments
     page can show what was first captured, what it became, and why.
 
-    Only `amount`, `payment_method`, `deposit_to` and `reference` are correctable. Date, customer
+    Only `amount`, `payment_method`, `deposit_to`, `reference` and `date` are correctable. Customer
     and the job-card allocations are not — those change what the payment IS rather than fixing how
     it was keyed, and belong in a fresh payment or a refund.
+
+    A DATE-ONLY correction (everything else unchanged) is allowed even when the job card has
+    released items, consumed stock or been invoiced, because the amount and allocations do not
+    move. It is still refused by the 24 hour window, closed/frozen periods (the old date AND the
+    new one), cleared cheques, reconciled entries and refunds. A date in the future is refused.
 
     `reference` defaults to the original's when not supplied, so a caller correcting only the
     amount need not echo it back.
@@ -10751,10 +10799,18 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
     # Re-checked server-side even though the dialog already called it — the client's answer is a
     # UX affordance, never the gate.
     eligibility = get_payment_correction_eligibility(payment)
-    if not eligibility["can_correct"]:
-        frappe.throw("This payment cannot be corrected:<br>• " + "<br>• ".join(eligibility["reasons"]))
 
     original = frappe.get_doc("Payments", payment)
+    new_date = frappe.utils.getdate(date) if date else frappe.utils.getdate(original.date)
+    date_changed = new_date != frappe.utils.getdate(original.date)
+    if date_changed:
+        if new_date > frappe.utils.getdate(frappe.utils.nowdate()):
+            frappe.throw("The payment date cannot be in the future.")
+        # The old date was checked by the eligibility call; the new one needs the same test, or a
+        # payment could be moved into a closed or frozen period.
+        new_date_reasons = _payment_period_closed_reasons(frappe._dict(date=new_date))
+        if new_date_reasons:
+            frappe.throw("This payment cannot be moved to that date:<br>• " + "<br>• ".join(new_date_reasons))
 
     # None means "leave the reference as it is" — an explicit empty string is a deliberate clear,
     # so only fall back to the original when the caller omitted the field entirely.
@@ -10788,14 +10844,19 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
     if payment_method in REFERENCE_REQUIRED_PAYMENT_METHODS and not reference:
         frappe.throw(f"Reference is required for {payment_method} payments.")
 
-    unchanged = (
+    fields_unchanged = (
         abs(flt(original.amount) - amount) <= 0.0001
         and (original.payment_method or "") == payment_method
         and (original.deposit_to or "") == deposit_to
         and (original.reference or "") == reference
     )
-    if unchanged:
-        frappe.throw("Nothing to correct — amount, method, account and reference are all unchanged.")
+    if fields_unchanged and not date_changed:
+        frappe.throw("Nothing to correct — amount, method, account, reference and date are all unchanged.")
+
+    # Only a pure date change may get past the job card blocks (released items, stock, invoice).
+    date_only = fields_unchanged and date_changed
+    if not eligibility["can_correct"] and not (date_only and eligibility.get("can_change_date")):
+        frappe.throw("This payment cannot be corrected:<br>• " + "<br>• ".join(eligibility["reasons"]))
 
     carried_allocations = _carry_over_correction_allocations(original, amount)
     old_by_job_card = {}
@@ -10805,7 +10866,7 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
     for row in carried_allocations:
         new_by_job_card[row["job_card"]] = new_by_job_card.get(row["job_card"], 0) + flt(row["amount"])
 
-    changes = _describe_payment_correction(original, amount, payment_method, deposit_to, reference)
+    changes = _describe_payment_correction(original, amount, payment_method, deposit_to, reference, new_date)
 
     # Defence in depth, not the primary guarantee: the whitelisted call already runs inside one
     # request transaction (neither Document.submit() nor .cancel() commits). The savepoint is here
@@ -10821,8 +10882,8 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
         pe.flags.ignore_permissions = True
         pe.cancel()
 
-        # Everything not being corrected is copied verbatim — the date, customer and quotation
-        # link are the original capture and must not drift.
+        # Everything not being corrected is copied verbatim — the customer and quotation link are
+        # the original capture and must not drift.
         replacement = frappe.get_doc({
             "doctype": "Payments",
             "customer": original.customer,
@@ -10831,7 +10892,7 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
             "job_card": original.job_card,
             "quotation": original.quotation,
             "amount": amount,
-            "date": original.date,
+            "date": new_date,
             "payment_method": payment_method,
             "deposit_to": deposit_to,
             "reference": reference,
@@ -10842,7 +10903,7 @@ def correct_payment(payment, amount, payment_method, deposit_to, reason, referen
         replacement.insert(ignore_permissions=True)
 
         payment_entry_name = _post_customer_payment_entry(
-            original.customer, amount, original.date, payment_method, deposit_to,
+            original.customer, amount, new_date, payment_method, deposit_to,
             replacement.reference, is_refund=False, payments_doc_name=replacement.name,
         )
         frappe.db.set_value("Payments", replacement.name, "payment_entry", payment_entry_name,
@@ -10922,7 +10983,7 @@ def void_payment(payment, reason):
     return {"voided": doc.name, "payment_entry": pe.name}
 
 
-def _describe_payment_correction(original, amount, payment_method, deposit_to, reference):
+def _describe_payment_correction(original, amount, payment_method, deposit_to, reference, new_date=None):
     """Human-readable before→after list for the audit note and the UI confirmation."""
     changes = []
     if abs(flt(original.amount) - flt(amount)) > 0.0001:
@@ -10935,6 +10996,10 @@ def _describe_payment_correction(original, amount, payment_method, deposit_to, r
         changes.append(f"Deposit To {original.deposit_to} → {deposit_to}")
     if (original.reference or "") != reference:
         changes.append(f"Reference {original.reference or '(none)'} → {reference or '(none)'}")
+    if new_date and frappe.utils.getdate(original.date) != frappe.utils.getdate(new_date):
+        changes.append(
+            f"Date {frappe.utils.formatdate(original.date)} → {frappe.utils.formatdate(new_date)}"
+        )
     return changes
 
 
@@ -11451,7 +11516,7 @@ def get_stock_entry_options():
         fields=["name"],
         order_by="name asc",
     )
-    sheet_sizes = get_glass_sheet_configs()
+    sheet_sizes = get_glass_sheet_configs(include_cutoff=0)
     return {
         "company": company,
         "suppliers": suppliers,
@@ -11654,7 +11719,7 @@ def _fold_opening_stock(entries, from_date=None, glass=False):
 
 
 @frappe.whitelist()
-def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, summary_only=False):
+def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, summary_only=False, to_time=None):
     """Reconstruct a running sheet balance alongside the standard SFT balance by parsing
     the underlying Purchase Receipts and Stock Entries for a glass item in a warehouse."""
     if not item_code or not warehouse:
@@ -11720,7 +11785,15 @@ def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, s
     sheet_balance = {}
     balance_as_of = {}
     result = []
-    
+
+    def _within_to_date(entry):
+        """On or before to_date; with to_time, a same-day entry must also be at or before it."""
+        if not to_date:
+            return True
+        if str(entry.posting_date) != str(to_date) or not to_time:
+            return str(entry.posting_date) <= str(to_date)
+        return frappe.utils.to_timedelta(entry.posting_time) <= frappe.utils.to_timedelta(to_time)
+
     is_laminated = frappe.db.get_value("Item", item_code, "custom_glass_type") == "Laminated"
     
     for entry in ledger:
@@ -11794,7 +11867,7 @@ def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, s
                             pass
         
         sheet_balance_clean = {k: v for k, v in sheet_balance.items() if abs(v) > 0.0001}
-        if not to_date or str(entry.posting_date) <= to_date:
+        if _within_to_date(entry):
             balance_as_of = dict(sheet_balance_clean)
 
         entry.sheets_in = sheets_in
@@ -11804,7 +11877,7 @@ def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, s
         
         # Only include in result if it falls before the requested end date; the start of the range
         # (and the 30 Sep opening) is applied by _fold_opening_stock below.
-        if not summary_only and not (to_date and str(entry.posting_date) > to_date):
+        if not summary_only and _within_to_date(entry):
             result.append(entry)
 
     if summary_only:
@@ -12109,10 +12182,7 @@ def save_jc_operations_consumption(job_card_name, consumption_json, confirm_shor
             
         sft_qty = 0
         for sheet in row_consumption:
-            size = sheet.get("size")
-            pcs = frappe.utils.flt(sheet.get("pcs"))
-            sft_per_sheet = next((frappe.utils.flt(c.get("sft")) for c in configs if c.get("size") == size), 0)
-            sft_qty += sft_per_sheet * pcs
+            sft_qty += _consumed_sheet_qty(sheet, configs, row.item_code)
             
         if sft_qty <= 0.0001:
             continue
@@ -12167,10 +12237,7 @@ def save_jc_operations_consumption(job_card_name, consumption_json, confirm_shor
             for itm, itm_sheets in sheets_by_item.items():
                 itm_sft_release_qty = 0
                 for sheet in itm_sheets:
-                    size = sheet.get("size")
-                    pcs = frappe.utils.flt(sheet.get("pcs"))
-                    sft_per_sheet = next((frappe.utils.flt(c.get("sft")) for c in configs if c.get("size") == size), 0)
-                    itm_sft_release_qty += sft_per_sheet * pcs
+                    itm_sft_release_qty += _consumed_sheet_qty(sheet, configs, itm)
                 
                 if itm_sft_release_qty > 0.0001:
                     _create_glass_deduction_stock_entry_for_row(
@@ -12194,12 +12261,9 @@ def _jc_operations_shortfalls(pending, configs, warehouse):
         for sheet in row_consumption:
             if _is_cutoff_sheet(sheet):
                 continue
-            sft_per_sheet = next(
-                (frappe.utils.flt(c.get("sft")) for c in configs if c.get("size") == sheet.get("size")), 0
-            )
             # Same fallback as the deduction: a Resized sheet with no item is the row's own glass.
             item = sheet.get("item_consumed") or row.item_code
-            needed[item] = needed.get(item, 0) + sft_per_sheet * frappe.utils.flt(sheet.get("pcs"))
+            needed[item] = needed.get(item, 0) + _consumed_sheet_qty(sheet, configs, row.item_code)
 
     shortfalls = []
     for item, qty in needed.items():

@@ -128,9 +128,8 @@
   },
   {
    "fieldname": "account_term",
-   "fieldtype": "Select",
+   "fieldtype": "Data",
    "label": "Account Term",
-   "options": "\nPayment must clear\nCurrent cheque\nPD cheque 7 days\nPD cheque 15 days\nPD cheque 30 days\nPD cheque 45 days\nOn account 5 days\nOn account 7 days\nOn account 10 days\nOn account 14 days\nOn account 20 days\nOn account 25 days\nOn account 30 days\nOn account 35 days\nOn account 45 days\nOn account 60 days\nOn account 75 days",
    "read_only": 1
   },
   {

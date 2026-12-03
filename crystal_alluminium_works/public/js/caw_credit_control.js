@@ -119,4 +119,97 @@
 	];
 
 	window.CAWCredit = { show_block: show_credit_block, request_approval: open_request_approval };
+
+	// ── Account term picker ───────────────────────────────────────────────────────────────
+	// The dropdown lists a few terms plus "On account (custom days)"; picking that reveals a
+	// Credit Days box, and the term saved is "On account N days" (credit_control.is_valid_term).
+	// Shared by Edit Account Controls, Apply for Credit, Approve Credit Account and the per-job
+	// term change, so all four behave the same.
+	const CUSTOM_TERM = 'On account (custom days)';
+	const MAX_DAYS = 365;
+
+	// Two dialog fields for one term. `current` is added to the list when it isn't one of the
+	// choices (an older "On account 14 days"), so opening a dialog never blanks a valid term.
+	function term_fields(fieldname, terms, current, opts) {
+		opts = opts || {};
+		let list = (terms || []).slice();
+		if (current && !list.includes(current)) {
+			let at = list.indexOf(CUSTOM_TERM);
+			list.splice(at === -1 ? list.length : at, 0, current);
+		}
+		let custom = `eval:doc.${fieldname}==="${CUSTOM_TERM}"`;
+		return [
+			Object.assign({
+				fieldtype: 'Select',
+				fieldname: fieldname,
+				label: opts.label || 'Account Term',
+				options: (opts.blank ? [''] : []).concat(list).join('\n'),
+				default: current || '',
+				reqd: opts.reqd === undefined ? 1 : opts.reqd,
+				read_only: opts.read_only ? 1 : 0,
+				description: opts.description || ''
+			}),
+			{
+				fieldtype: 'Int',
+				fieldname: fieldname + '_days',
+				label: 'Credit Days',
+				depends_on: custom,
+				mandatory_depends_on: custom,
+				description: `Number of days to pay, 1 to ${MAX_DAYS}.`
+			}
+		];
+	}
+
+	// The term to send to the server, or null (after telling the user) when custom days are missing.
+	function resolve_term(values, fieldname) {
+		let term = values[fieldname];
+		if (term !== CUSTOM_TERM) return term;
+		let days = cint(values[fieldname + '_days']);
+		if (days < 1 || days > MAX_DAYS) {
+			frappe.msgprint(`Enter Credit Days from 1 to ${MAX_DAYS}.`);
+			return null;
+		}
+		return `On account ${days} days`;
+	}
+
+	window.CAWTerms = { CUSTOM: CUSTOM_TERM, fields: term_fields, resolve: resolve_term };
+
+	// A window that shows an uploaded document (PDF or photo) in place, with a Download button.
+	// Used wherever a company document can be viewed (Customer Manager, Account Approvals).
+	function open_document_viewer(file_url, title) {
+		const esc = frappe.utils.escape_html;
+		const url = encodeURI(decodeURI(file_url));
+		const ext = (url.split("?")[0].split(".").pop() || "").toLowerCase();
+		const filename = decodeURIComponent(url.split("?")[0].split("/").pop() || "document");
+		let body;
+		if (["png", "jpg", "jpeg", "gif", "webp", "bmp"].includes(ext)) {
+			body = `<img src="${esc(url)}" style="max-width:100%;max-height:75vh;display:block;margin:0 auto;">`;
+		} else if (ext === "pdf") {
+			body = `<iframe src="${esc(url)}" style="width:100%;height:75vh;border:0;"></iframe>`;
+		} else {
+			body = `<p style="padding:24px 0;text-align:center;color:var(--text-muted);">
+				A <b>.${esc(ext || "unknown")}</b> file can't be previewed in the browser.<br>
+				Download it to open it.</p>`;
+		}
+		const dialog = new frappe.ui.Dialog({
+			title: title || "Document",
+			size: "extra-large",
+			fields: [{ fieldtype: "HTML", fieldname: "preview", options: body }],
+			primary_action_label: "Download",
+			primary_action: function () {
+				const a = document.createElement("a");
+				a.href = url;
+				a.download = filename;
+				document.body.appendChild(a);
+				a.click();
+				a.remove();
+			},
+			secondary_action_label: "Open in new tab",
+			secondary_action: function () {
+				window.open(url, "_blank");
+			},
+		});
+		dialog.show();
+	}
+	window.CAWDocViewer = { open: open_document_viewer };
 })();

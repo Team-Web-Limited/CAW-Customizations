@@ -452,7 +452,28 @@ function jc_get_row_need_sft(row) {
 	if (jc_is_tracked_sheet_row(row)) {
 		return flt(row.custom_sheet_sft || 0) * flt(row.custom_sheet_pcs || 0) || flt(row.qty || 0);
 	}
-	return flt(row.custom_area_sqft || 0) * flt(row.qty || 0);
+	// Toughened glass is sold by the piece, so a row with no area still has something to cover.
+	return flt(row.custom_area_sqft || 0) * flt(row.qty || 0)
+		|| (row.custom_glass_type === 'Toughened' ? flt(row.qty || 0) : 0);
+}
+
+// Toughened glass is received and sold in pieces, not sheet sizes: its Glass Consumed entry
+// takes a Pcs count and no Size (api._is_toughened_piece_entry).
+function jc_is_toughened_code(toughened_codes, item_code) {
+	return !!item_code && toughened_codes.has(String(item_code).trim());
+}
+
+// Turns the Size dropdown off for a toughened item (and back on otherwise). Cutoffs is handled
+// by jc_sync_cutoff_size and takes precedence, so call this after it.
+function jc_sync_toughened_size($size, is_toughened, is_cutoff) {
+	if (is_cutoff) return;
+	let $blank = $size.find('option[value=""]').first();
+	if (is_toughened) {
+		$size.val('').prop('disabled', true);
+		$blank.text('N/A — by pcs');
+	} else {
+		$blank.text('');
+	}
 }
 
 // Ordinary glass sold as whole sheets (api._is_tracked_sheet_row). It only comes to JC
@@ -695,6 +716,10 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 		// Codes whose stock entry is already posted — their Glass Consumed entries can't be
 		// edited or removed any more (see api.py get_jc_operations_locked_items).
 		let locked_codes = new Set(locked_item_codes || []);
+		let toughened_codes = new Set(
+			(glass_items || []).filter(i => i.custom_glass_type === 'Toughened').map(i => String(i.item_code).trim())
+		);
+		let is_toughened = code => jc_is_toughened_code(toughened_codes, code);
 		// Index into `ledger` of the row currently open for inline editing, if any.
 		let editing_idx = null;
 
@@ -879,7 +904,7 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 			return `
 				<tr>
 					<td>${jc_escape(entry.item_consumed)}</td>
-					<td>${jc_escape(entry.size)}</td>
+					<td>${entry.size ? jc_escape(entry.size) : (entry.is_cutoff ? '' : '<span class="text-muted">by pcs</span>')}</td>
 					<td style="text-align:right;">${entry.is_cutoff ? 'N/A' : jc_number(entry.pcs, 0)}</td>
 					<td>${jc_escape(produce_label_by_code[entry.produces] || entry.produces)}</td>
 					<td style="white-space:nowrap;">${actions}</td>
@@ -939,6 +964,7 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 			let $pcs = $row.find('.jc-edit-pcs');
 			let $produces = $row.find('.jc-edit-produces');
 			jc_sync_cutoff_size($size, is_cutoff);
+			jc_sync_toughened_size($size, is_toughened(consumed), is_cutoff);
 			if (is_cutoff) {
 				$pcs.val('').prop('disabled', true).attr('placeholder', 'N/A');
 			} else {
@@ -955,13 +981,16 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 			let $row = d.$wrapper.find('.jc-ledger-edit-row');
 			let consumed = ($row.find('.jc-edit-consumed').val() || '').trim();
 			let is_cutoff = jc_is_cutoff_item(consumed);
-			let size = is_cutoff ? JC_CUTOFF_SIZE_VALUE : $row.find('.jc-edit-size').val();
+			let by_pcs = !is_cutoff && is_toughened(consumed);
+			let size = is_cutoff ? JC_CUTOFF_SIZE_VALUE : (by_pcs ? '' : $row.find('.jc-edit-size').val());
 			let pcs = is_cutoff ? 0 : parseInt($row.find('.jc-edit-pcs').val(), 10);
 			let auto_produces = !is_cutoff && cut_size_codes.has(consumed) ? consumed : null;
 			let produces = auto_produces || $row.find('.jc-edit-produces').val();
 
-			if (!consumed || !size || (!is_cutoff && (!pcs || pcs <= 0))) {
-				frappe.msgprint('Enter Consumed, Size, and a whole Pcs > 0 (or set Consumed to Cutoffs).');
+			if (!consumed || (!size && !by_pcs) || (!is_cutoff && (!pcs || pcs <= 0))) {
+				frappe.msgprint(by_pcs
+					? 'Enter a whole Pcs > 0 for the toughened glass.'
+					: 'Enter Consumed, Size, and a whole Pcs > 0 (or set Consumed to Cutoffs).');
 				return;
 			}
 			if (!produces) {
@@ -1048,6 +1077,8 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 
 			// 1 x 1 only ever means Cutoffs, so a real item never sees it.
 			jc_sync_cutoff_size($size, is_cutoff);
+			// Toughened glass is counted in pieces: no size to pick.
+			jc_sync_toughened_size($size, is_toughened(consumed), is_cutoff);
 			if (is_cutoff) {
 				// Cutoffs means unmeasured scrap — no sheet count to track and nothing
 				// deducted from stock, so Size/Pcs don't apply; disable both so it's
@@ -1073,6 +1104,7 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 				$lbl.text('');
 				return;
 			}
+			if (is_toughened(item_code)) return;
 			frappe.call({
 				method: 'crystal_alluminium_works.api.get_item_stock_balance',
 				args: { item_code: item_code },
@@ -1112,13 +1144,16 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 		d.$wrapper.on('click', '.jc-ledger-add-btn', function() {
 			let consumed = (d.$wrapper.find('.jc-ledger-consumed').val() || '').trim();
 			let is_cutoff = jc_is_cutoff_item(consumed);
-			let size = is_cutoff ? JC_CUTOFF_SIZE_VALUE : d.$wrapper.find('.jc-ledger-size').val();
+			let by_pcs = !is_cutoff && is_toughened(consumed);
+			let size = is_cutoff ? JC_CUTOFF_SIZE_VALUE : (by_pcs ? '' : d.$wrapper.find('.jc-ledger-size').val());
 			let pcs = is_cutoff ? 0 : parseInt(d.$wrapper.find('.jc-ledger-pcs').val(), 10);
 			let auto_produces = !is_cutoff && cut_size_codes.has(consumed) ? consumed : null;
 			let produces = auto_produces || d.$wrapper.find('.jc-ledger-produces').val();
 
-			if (!consumed || !size || (!is_cutoff && (!pcs || pcs <= 0))) {
-				frappe.msgprint('Enter Consumed, Size, and a whole Pcs > 0 (or set Consumed to Cutoffs).');
+			if (!consumed || (!size && !by_pcs) || (!is_cutoff && (!pcs || pcs <= 0))) {
+				frappe.msgprint(by_pcs
+					? 'Enter a whole Pcs > 0 for the toughened glass.'
+					: 'Enter Consumed, Size, and a whole Pcs > 0 (or set Consumed to Cutoffs).');
 				return;
 			}
 			if (!produces) {
@@ -1145,6 +1180,7 @@ function open_jc_operations_modal(page, job_card, quotation, options) {
 
 			d.$wrapper.find('.jc-ledger-consumed').val('');
 			jc_sync_cutoff_size(d.$wrapper.find('.jc-ledger-size').val(''), false);
+			jc_sync_toughened_size(d.$wrapper.find('.jc-ledger-size'), false, false);
 			d.$wrapper.find('.jc-ledger-pcs').val('').prop('disabled', false).attr('placeholder', '');
 			d.$wrapper.find('.jc-ledger-produces').val('');
 			d.$wrapper.find('.jc-ledger-produces-wrap').hide();
@@ -3433,14 +3469,16 @@ async function open_override_job_term_dialog(page, job_card) {
 				fieldtype: 'HTML',
 				options: '<p class="text-muted">Only this job card changes; the customer keeps their own term. The reason is kept on the account history.</p>'
 			},
-			{ fieldtype: 'Select', fieldname: 'term', label: 'Account Term', options: (options.terms || []).join('\n'), default: job_card.account_term, reqd: 1 },
+			...CAWTerms.fields('term', options.terms, job_card.account_term, {}),
 			{ fieldtype: 'Small Text', fieldname: 'reason', label: 'Reason', reqd: 1 }
 		],
 		primary_action_label: 'Save',
 		primary_action(values) {
+			let term = CAWTerms.resolve(values, 'term');
+			if (term === null) return;
 			frappe.call({
 				method: 'crystal_alluminium_works.credit_control.override_job_term',
-				args: { job_card: job_card.name, term: values.term, reason: values.reason },
+				args: { job_card: job_card.name, term: term, reason: values.reason },
 				freeze: true,
 				callback: () => {
 					dialog.hide();

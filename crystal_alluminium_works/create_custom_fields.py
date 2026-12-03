@@ -624,7 +624,6 @@ def get_account_control_fields():
     may change the Customer's account fields — enforced in credit_control.validate_customer."""
     from crystal_alluminium_works.credit_control import (
         ACCOUNT_STATUS_OPTIONS,
-        ACCOUNT_TERM_OPTIONS,
         CONTACT_ROLE_OPTIONS,
     )
 
@@ -634,8 +633,10 @@ def get_account_control_fields():
             {
                 "fieldname": "custom_account_term",
                 "label": "Account Term",
-                "fieldtype": "Select",
-                "options": ACCOUNT_TERM_OPTIONS,
+                # Data, not Select: On account takes any number of days (credit_control.is_valid_term,
+                # checked in validate_customer).
+                "fieldtype": "Data",
+                "options": "",
                 "insert_after": "custom_customer_billing_type",
                 "in_standard_filter": 1,
                 "description": "How and when this customer pays. Set by Accounts.",
@@ -690,8 +691,8 @@ def get_account_control_fields():
             {
                 "fieldname": "custom_requested_term",
                 "label": "Requested Term",
-                "fieldtype": "Select",
-                "options": ACCOUNT_TERM_OPTIONS,
+                "fieldtype": "Data",
+                "options": "",
                 "read_only": 1,
                 "insert_after": "custom_documents_due_on",
                 "depends_on": "eval:doc.custom_account_status=='Pending documents'",

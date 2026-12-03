@@ -1,7 +1,7 @@
 import json
 
 import frappe
-from frappe.utils import flt, getdate, nowdate
+from frappe.utils import flt, get_datetime, getdate, nowdate, now_datetime
 
 # These are stock Items under "Glass" (so plain job-costing services could be
 # priced/consumed like any other item) but aren't physical stock a warehouse
@@ -10,8 +10,12 @@ from frappe.utils import flt, getdate, nowdate
 GLASS_SERVICE_ITEM_KEYWORDS = ("Polishing", "Drilling", "Sandblasting", "Hole", "Notching", "Notch")
 
 
-@frappe.whitelist()
-def get_items_for_adjustment(item_group, warehouse):
+def _adjustment_items(item_group, warehouse, as_of=None, search=None):
+	"""Every item this page lists for the group, in order, with its balance as at `as_of`
+	(None = now). Glass items also carry the per-size sheet balance as at the same date.
+
+	The cheap list comes first; the expensive per-item balances are added by the caller for
+	one page at a time (see _add_balances), so a long group is not computed in full on load."""
 	fields = ["name as item_code", "item_name as description", "stock_uom"]
 	if item_group == "Glass":
 		fields.append("custom_glass_type")
@@ -23,33 +27,20 @@ def get_items_for_adjustment(item_group, warehouse):
 		order_by="name asc"
 	)
 
+	# Narrowed before anything expensive (the Laminated sheet check below) is worked out.
+	search = (search or "").strip().lower()
+	if search:
+		items = [
+			i for i in items
+			if search in (i.item_code or "").lower() or search in (i.description or "").lower()
+		]
+
 	if item_group == "Glass":
 		items = [
 			i for i in items
 			if not any(k in (i.description or "") for k in GLASS_SERVICE_ITEM_KEYWORDS)
 		]
 
-	if not items:
-		return []
-
-	item_codes = [d.item_code for d in items]
-	bins = frappe.get_all(
-		"Bin",
-		filters={"item_code": ["in", item_codes], "warehouse": warehouse},
-		fields=["item_code", "actual_qty"]
-	)
-	bin_map = {d.item_code: d.actual_qty for d in bins}
-
-	if item_group == "Glass":
-		from crystal_alluminium_works.api import get_glass_stock_ledger
-
-	for item in items:
-		item.current_qty = flt(bin_map.get(item.item_code, 0.0), 4)
-		if item_group == "Glass":
-			glass_data = get_glass_stock_ledger(item.item_code, warehouse)
-			item.sheet_balance = glass_data.get("final_sheet_balance", {})
-
-	if item_group == "Glass":
 		# Laminated glass is repacked from Ordinary sheets rather than stocked by
 		# sheet size directly, so get_glass_stock_ledger never tracks a sheet
 		# balance for it (see the is_laminated check there) — it always shows
@@ -57,20 +48,80 @@ def get_items_for_adjustment(item_group, warehouse):
 		# reflecting real numbers once the repack process posts its own stock
 		# moves. Only hidden while it has no sheets on record, so a Laminated
 		# item that does pick up a balance some other way still surfaces here.
-		items = [
-			i for i in items
-			if not (
-				i.custom_glass_type == "Laminated"
-				and sum((i.sheet_balance or {}).values()) == 0
-			)
-		]
+		# Needs the sheet balance, so it is worked out for the Laminated items only,
+		# before paging, to keep the page counts right.
+		laminated = [i for i in items if i.custom_glass_type == "Laminated"]
+		if laminated:
+			hidden = {
+				i.item_code for i in laminated
+				if sum(_sheet_balance(i.item_code, warehouse, as_of).values()) == 0
+			}
+			items = [i for i in items if i.item_code not in hidden]
 
 	return items
 
+
+def _sheet_balance(item_code, warehouse, as_of=None):
+	from crystal_alluminium_works.api import get_glass_stock_ledger
+
+	return get_glass_stock_ledger(
+		item_code,
+		warehouse,
+		to_date=str(as_of.date()) if as_of else None,
+		to_time=as_of.strftime("%H:%M:%S") if as_of else None,
+		summary_only=True,
+	).get("final_sheet_balance", {})
+
+
+def _add_balances(items, item_group, warehouse, as_of=None):
+	if not items:
+		return
+
+	if as_of:
+		from erpnext.stock.utils import get_stock_balance
+
+		# The same moment submit_stock_reconciliation posts at.
+		qty_map = {
+			i.item_code: get_stock_balance(i.item_code, warehouse, as_of.date(), as_of.strftime("%H:%M:%S"))
+			for i in items
+		}
+	else:
+		bins = frappe.get_all(
+			"Bin",
+			filters={"item_code": ["in", [i.item_code for i in items]], "warehouse": warehouse},
+			fields=["item_code", "actual_qty"]
+		)
+		qty_map = {d.item_code: d.actual_qty for d in bins}
+
+	for item in items:
+		item.current_qty = flt(qty_map.get(item.item_code, 0.0), 4)
+		if item_group == "Glass":
+			item.sheet_balance = _sheet_balance(item.item_code, warehouse, as_of)
+
+
+@frappe.whitelist()
+def get_items_for_adjustment(item_group, warehouse, posting_date=None, start=0, page_length=50, posting_time=None, search=None):
+	"""One page of the items to count, with their balances as at `posting_date` and
+	`posting_time` (blank = now; a past date with no time is end of day).
+
+	Returns {items, total, as_of}. page_length 0 returns every item (the download uses that)."""
+	as_of = _clean_posting_date(posting_date, posting_time)
+	items = _adjustment_items(item_group, warehouse, as_of, search)
+	total = len(items)
+
+	start = max(int(start or 0), 0)
+	page_length = max(int(page_length or 0), 0)
+	page = items[start:start + page_length] if page_length else items
+	_add_balances(page, item_group, warehouse, as_of)
+
+	return {"items": page, "total": total, "as_of": str(as_of) if as_of else None}
+
+
 @frappe.whitelist(methods=["GET"])
-def download_adjustment_sheet(item_group, warehouse):
-	"""Excel count sheet of the items this page lists for a warehouse and item group: current
-	stock plus a blank Counted Qty column to fill in. Glass also gets its per-size sheet counts."""
+def download_adjustment_sheet(item_group, warehouse, posting_date=None, posting_time=None, search=None):
+	"""Excel count sheet of the items this page lists for a warehouse and item group: stock as at
+	the posting date plus a blank Counted Qty column to fill in. Glass also gets its per-size
+	sheet counts."""
 	from crystal_alluminium_works.api import _stream_xlsx_file
 
 	is_glass = item_group == "Glass"
@@ -80,7 +131,7 @@ def download_adjustment_sheet(item_group, warehouse):
 	header += ["Counted Qty", "U/M"]
 
 	rows = [header]
-	for item in get_items_for_adjustment(item_group, warehouse):
+	for item in get_items_for_adjustment(item_group, warehouse, posting_date, page_length=0, posting_time=posting_time, search=search)["items"]:
 		line = [item.item_code, item.description or "", flt(item.current_qty, 4)]
 		if is_glass:
 			balance = item.get("sheet_balance") or {}
@@ -100,7 +151,7 @@ def submit_stock_reconciliation(payload):
 	warehouse = data.get("warehouse")
 	item_group = data.get("item_group")
 	items = data.get("items", [])
-	posting_date = _clean_posting_date(data.get("posting_date"))
+	posting_date = _clean_posting_date(data.get("posting_date"), data.get("posting_time"))
 	# Optional override for the Stock Reconciliation difference account. The page does
 	# not send it yet; blank means the company's Stock Adjustment account, as before.
 	difference_account = data.get("difference_account") or None
@@ -134,22 +185,31 @@ def submit_stock_reconciliation(payload):
 	return _submit_plain_reconciliation(warehouse, items, posting_date, difference_account)
 
 
-def _clean_posting_date(value):
-	"""Blank means "now" (returns None). A past date is posted at 23:59:59 so it lands
-	after that day's other movements, like the 30 Sep opening entries. Future dates are refused."""
+def _clean_posting_date(value, posting_time=None):
+	"""The moment to post at and to read balances as at, or None for "now".
+
+	Blank date means now. A past date with no time is taken at 23:59:59, so it lands after that
+	day's other movements, like the 30 Sep opening entries. Today with no time is also now. A
+	moment in the future is refused."""
 	if not value:
 		return None
 	date = getdate(value)
-	if date > getdate(nowdate()):
+	today = getdate(nowdate())
+	if date > today:
 		frappe.throw("Posting Date cannot be in the future.")
-	return None if date == getdate(nowdate()) else date
+	if not posting_time:
+		return None if date == today else get_datetime(f"{date} 23:59:59")
+	moment = get_datetime(f"{date} {posting_time}")
+	if moment > now_datetime():
+		frappe.throw("Posting Time cannot be in the future.")
+	return moment
 
 
 def _apply_posting_date(doc, posting_date):
 	if posting_date:
 		doc.set_posting_time = 1
-		doc.posting_date = posting_date
-		doc.posting_time = "23:59:59"
+		doc.posting_date = posting_date.date()
+		doc.posting_time = posting_date.strftime("%H:%M:%S")
 
 
 def _submit_plain_reconciliation(warehouse, items, posting_date=None, difference_account=None):
@@ -192,7 +252,7 @@ def _submit_glass_sheet_adjustment(warehouse, items, posting_date=None):
 	from the client, so a stale page (someone else adjusted stock in between)
 	can't silently post the wrong delta.
 	"""
-	from crystal_alluminium_works.api import get_glass_sheet_configs, get_glass_stock_ledger
+	from crystal_alluminium_works.api import get_glass_sheet_configs
 
 	sheet_map = {c.size: flt(c.sft) for c in get_glass_sheet_configs()}
 	company = frappe.db.get_value("Warehouse", warehouse, "company")
@@ -208,7 +268,9 @@ def _submit_glass_sheet_adjustment(warehouse, items, posting_date=None):
 		if not targets:
 			continue
 
-		current = get_glass_stock_ledger(item_code, warehouse).get("final_sheet_balance", {})
+		# As at the posting date, so a backdated adjustment is measured against what was on the
+		# shelves that day, not today.
+		current = _sheet_balance(item_code, warehouse, posting_date)
 
 		consumed = []
 		returned = []

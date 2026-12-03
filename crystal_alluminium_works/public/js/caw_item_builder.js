@@ -105,6 +105,7 @@
 		if (CACHE.sheet_configs) { cb(CACHE.sheet_configs); return; }
 		frappe.call({
 			method: 'crystal_alluminium_works.api.get_glass_sheet_configs',
+			args: { include_cutoff: 0 },
 			callback: r => { CACHE.sheet_configs = r.message || []; cb(CACHE.sheet_configs); },
 		});
 	}

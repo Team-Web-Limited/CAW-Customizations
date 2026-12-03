@@ -56,16 +56,19 @@ add_to_apps_screen = [
 # include js, css files in header of desk.html
 # app_include_css = "/assets/crystal_alluminium_works/css/crystal_alluminium_works.css"
 app_include_js = [
+	# Frappe adds no version to these URLs, and assets are served with a 12 hour cache, so a changed
+	# file is not fetched again until the cache runs out. Bump the ?v= on a file when you edit it.
 	"/assets/crystal_alluminium_works/js/workspace_sidebar_accordion.js",
+	"/assets/crystal_alluminium_works/js/caw_approval_badge.js?v=20261206",
 	# Shared category-aware "add item" modal (ported from Quotation Builder), used by the
 	# Sales Invoice Manager edit-items flow so items get quotation-builder-grade entry & pricing.
-	"/assets/crystal_alluminium_works/js/caw_item_builder.js",
+	"/assets/crystal_alluminium_works/js/caw_item_builder.js?v=20261202",
 	# Shared "Create Payment" dialog (moved out of the Payments page), used by Quotation
 	# Manager's Record/Refund Deposit actions so they open in place instead of navigating away.
-	"/assets/crystal_alluminium_works/js/caw_payment_dialog.js",
+	"/assets/crystal_alluminium_works/js/caw_payment_dialog.js?v=20261202",
 	# Account controls: the dialog shown when an account limit, overdue balance or hold stops a
 	# job card, release or invoice (credit_control.CreditControlBlock), on every page.
-	"/assets/crystal_alluminium_works/js/caw_credit_control.js",
+	"/assets/crystal_alluminium_works/js/caw_credit_control.js?v=20261203",
 	# Adds a Customer Billing Type filter to the standard Customer Ledger Summary report.
 	"/assets/crystal_alluminium_works/js/customer_ledger_summary_filter.js",
 	# Bank Reconciliation Statement: Payment Document links open their own document again.

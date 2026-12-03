@@ -1131,7 +1131,11 @@
 	// ---------------------------------------------------------------------------
 
 	/**
-	 * Correct a mis-keyed payment: amount, method and deposit account only.
+	 * Correct a mis-keyed payment: amount, method, deposit account, reference and date.
+	 *
+	 * When job card checks block a full correction (items released, stock used, invoiced) but the
+	 * payment is otherwise correctable, the dialog opens in DATE-ONLY mode: the other fields are
+	 * read-only, because only the date can move without touching what the job card already did.
 	 *
 	 * A sibling of open() rather than a mode of it. open() is built end to end around choosing a
 	 * customer, loading their outstanding job cards, the allocations grid and the live advance
@@ -1149,7 +1153,8 @@
 		let eligibility = options.eligibility;
 		let payment = options.payment;
 
-		if (!eligibility || !eligibility.can_correct) {
+		let date_only = !!(eligibility && !eligibility.can_correct && eligibility.can_change_date);
+		if (!eligibility || (!eligibility.can_correct && !date_only)) {
 			frappe.msgprint({
 				title: __('Cannot correct this payment'),
 				indicator: 'red',
@@ -1172,6 +1177,14 @@
 			context_rows.push(['Job Cards', eligibility.job_cards.join(', ')]);
 		}
 
+		let date_only_html = date_only
+			? '<div style="margin-top:10px;padding:8px 10px;background:#2490ef15;border-left:3px solid #2490ef;font-size:12px;">'
+				+ '<b>' + __('Date only.') + '</b> ' + __('Amount, method and reference cannot change because:')
+				+ '<ul style="margin:4px 0 0 16px;padding:0;">'
+				+ (eligibility.reasons || []).map(function(r) { return '<li>' + frappe.utils.escape_html(r) + '</li>'; }).join('')
+				+ '</ul></div>'
+			: '';
+
 		let warnings_html = (eligibility.warnings || []).length
 			? '<div style="margin-top:10px;padding:8px 10px;background:#f39c1215;border-left:3px solid #f39c12;font-size:12px;">'
 				+ (eligibility.warnings || []).map(frappe.utils.escape_html).join('<br>') + '</div>'
@@ -1193,26 +1206,37 @@
 						+ '<div style="margin-top:10px;padding:8px 10px;background:var(--subtle-fg);border-radius:4px;">'
 						+ __('Correcting this cancels Payment Entry {0} and posts a new one. The original payment stays on record.',
 							[frappe.utils.escape_html(String(current.payment_entry || ''))])
-						+ '</div>' + warnings_html + '</div>'
+						+ '</div>' + date_only_html + warnings_html + '</div>'
 				},
 				{ fieldtype: 'Section Break' },
+				{
+					fieldtype: 'Date',
+					fieldname: 'date',
+					label: __('Date'),
+					reqd: 1,
+					default: current.date,
+					description: __('Moves the Payment Entry to this date. Cannot be in the future or in a closed period.')
+				},
+				{ fieldtype: 'Column Break' },
 				{
 					fieldtype: 'Currency',
 					fieldname: 'amount',
 					label: __('Amount'),
 					reqd: 1,
+					read_only: date_only ? 1 : 0,
 					default: flt(current.amount),
 					description: min_amount > 0
 						? __('Cannot go below {0}, already allocated to job cards.', [format_currency(min_amount, 'KES')])
 						: ''
 				},
-				{ fieldtype: 'Column Break' },
+				{ fieldtype: 'Section Break' },
 				{
 					fieldtype: 'Select',
 					fieldname: 'payment_method',
 					label: __('Payment Method'),
 					options: [''].concat(mode_of_payments).join('\n'),
 					reqd: 1,
+					read_only: date_only ? 1 : 0,
 					default: current.payment_method,
 					onchange: function() {
 						// Same derivation as the create dialog: the account follows the method, so a
@@ -1249,6 +1273,7 @@
 					fieldtype: 'Data',
 					fieldname: 'reference',
 					label: __('Reference'),
+					read_only: date_only ? 1 : 0,
 					default: current.reference,
 					// Toggled by payment_method's onchange above, and seeded here for the method
 					// the payment already has.
@@ -1279,9 +1304,16 @@
 				if ((values.reference || '') !== (current.reference || '')) {
 					changes.push(__('Reference') + ': ' + (current.reference || __('(none)')) + ' → ' + (values.reference || __('(none)')));
 				}
+				if (values.date && values.date !== current.date) {
+					if (values.date > frappe.datetime.get_today()) {
+						frappe.msgprint(__('The payment date cannot be in the future.'));
+						return;
+					}
+					changes.push(__('Date') + ': ' + frappe.datetime.str_to_user(current.date) + ' → ' + frappe.datetime.str_to_user(values.date));
+				}
 
 				if (!changes.length) {
-					frappe.msgprint(__('Nothing to correct — amount, method, account and reference are unchanged.'));
+					frappe.msgprint(__('Nothing to correct — amount, method, account, reference and date are unchanged.'));
 					return;
 				}
 				if (amount <= 0) {
@@ -1317,6 +1349,7 @@
 								payment_method: values.payment_method,
 								deposit_to: values.deposit_to,
 								reference: values.reference || '',
+								date: values.date,
 								reason: values.reason
 							},
 							freeze: true,

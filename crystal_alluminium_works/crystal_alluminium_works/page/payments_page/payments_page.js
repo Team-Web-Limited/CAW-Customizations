@@ -94,15 +94,9 @@ async function render_payments_page(page) {
 	</style>
 
 	<div class="pay-page">
-		<div class="pay-balance-banner" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:14px 18px;margin-bottom:18px;border:1px solid var(--border-color);border-radius:8px;background:var(--fg-color);box-shadow:var(--shadow-xs);">
-			<div>
-				<div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;">${__('Current Paybill Balance')}</div>
-				<div class="pay-balance-note" style="font-size:12px;color:var(--text-muted);">${__('What is in the Paybill account now, after money that has left it')}</div>
-			</div>
-			<div style="text-align:right;">
-				<div class="pay-balance-value" style="font-size:24px;font-weight:700;color:var(--heading-color);">…</div>
-				<div class="pay-balance-updated" style="font-size:11px;color:var(--text-muted);"></div>
-			</div>
+		<div class="pay-balance-banner" title="${__('Current Paybill balance: what is in the account now, after money that has left it')}" style="text-align:right;margin-bottom:12px;">
+			<div class="pay-balance-value" style="font-size:20px;font-weight:700;line-height:1.2;color:var(--heading-color);">…</div>
+			<div class="pay-balance-updated" style="font-size:11px;color:var(--text-muted);"></div>
 		</div>
 		<div class="pay-card">
 			<div class="pay-card-header">
@@ -231,18 +225,22 @@ function setup_payments_page_tabs(page, $body) {
 	let $page = $body.find('.pay-page');
 	let $payments_pane = $('<div class="pay-tab-pane" data-pane="payments"></div>').append($page.children().not('.pay-balance-banner'));
 	let $accounts_pane = $('<div class="pay-tab-pane" data-pane="accounts" hidden></div>');
+	let $paybill_pane = $('<div class="pay-tab-pane" data-pane="paybill" hidden></div>');
 	let $tabs = $(`
 		<style>
-			.pay-tabs { display:flex; gap:4px; border-bottom:1px solid var(--border-color); margin-bottom:18px; }
+			.pay-tabs { display:flex; align-items:flex-end; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--border-color); margin-bottom:18px; }
 			.pay-tab { padding:9px 16px; font-size:13px; font-weight:600; color:var(--text-muted); cursor:pointer; border:1px solid transparent; border-bottom:0; border-radius:6px 6px 0 0; background:none; }
 			.pay-tab.active { color:var(--heading-color); background:var(--fg-color); border-color:var(--border-color); margin-bottom:-1px; }
 		</style>
 		<div class="pay-tabs">
 			<button type="button" class="pay-tab active" data-tab="payments">${__('Payments')}</button>
 			<button type="button" class="pay-tab" data-tab="accounts">${__('Account Movements')}</button>
+			<button type="button" class="pay-tab" data-tab="paybill">${__('Paybill Movements')}</button>
 		</div>
 	`);
-	$page.append($tabs, $payments_pane, $accounts_pane);
+	// The Paybill balance sits at the right-hand end of the tab row.
+	$tabs.filter('.pay-tabs').append($page.children('.pay-balance-banner').css({ 'margin': '0 0 0 auto', 'padding': '0 4px 4px' }));
+	$page.append($tabs, $payments_pane, $accounts_pane, $paybill_pane);
 
 	let timer = null;
 	function stop_refresh() {
@@ -266,6 +264,14 @@ function setup_payments_page_tabs(page, $body) {
 		$(this).addClass('active');
 		$payments_pane.prop('hidden', tab !== 'payments');
 		$accounts_pane.prop('hidden', tab !== 'accounts');
+		$paybill_pane.prop('hidden', tab !== 'paybill');
+		if (tab === 'paybill') {
+			if (!$paybill_pane.data('ready')) {
+				render_paybill_movements_shell($paybill_pane);
+				$paybill_pane.data('ready', 1);
+			}
+			load_paybill_movements($paybill_pane);
+		}
 		if (tab === 'accounts') {
 			if (!$accounts_pane.data('ready')) {
 				render_account_movements_shell($accounts_pane);
@@ -277,6 +283,134 @@ function setup_payments_page_tabs(page, $body) {
 			stop_refresh();
 		}
 	});
+}
+
+// ── Paybill Movements: the report of the same name, on a tab ───────────────────────────────
+const PAY_PAYBILL_STATUSES = ['Not recorded', 'Draft only', 'Recorded more than once', 'Recorded',
+	'No matching withdrawal', 'Not yet visible', 'Money in without a callback'];
+
+function render_paybill_movements_shell($pane) {
+	$pane.html(`
+		<style>
+			.pm-filters { display:flex; gap:12px; align-items:end; flex-wrap:wrap; margin-bottom:16px; }
+			.pm-filters label { display:block; margin-bottom:6px; color:var(--text-muted); font-size:12px; font-weight:600; }
+			.pm-cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+			.pm-card { flex:1; min-width:200px; background:var(--fg-color); border:1px solid var(--border-color); border-radius:8px; padding:12px 16px; }
+			.pm-card div:first-child { color:var(--text-muted); font-size:12px; margin-bottom:4px; }
+			.pm-card div:last-child { font-size:18px; font-weight:700; }
+			.pm-scroll { overflow:auto; max-height:560px; background:var(--fg-color); border:1px solid var(--border-color); border-radius:8px; }
+			.pm-table { width:100%; border-collapse:separate; border-spacing:0; }
+			.pm-table th { position:sticky; top:0; padding:10px 14px; font-size:12px; font-weight:700; color:var(--text-muted); background:var(--subtle-fg); border-bottom:1px solid var(--border-color); white-space:nowrap; text-align:left; }
+			.pm-table td { padding:10px 14px; font-size:13px; border-bottom:1px solid var(--border-color); vertical-align:top; }
+			.pm-table .num { text-align:right; white-space:nowrap; }
+		</style>
+		<div class="pm-filters">
+			<div><label>${__('From Date')}</label><input type="date" class="form-control pm-from"></div>
+			<div><label>${__('To Date')}</label><input type="date" class="form-control pm-to"></div>
+			<div>
+				<label>${__('Status')}</label>
+				<select class="form-control pm-status">
+					<option value="">${__('All')}</option>
+					${PAY_PAYBILL_STATUSES.map(s => `<option value="${s}">${__(s)}</option>`).join('')}
+				</select>
+			</div>
+			<button class="btn btn-primary pm-refresh">${__('Refresh')}</button>
+		</div>
+		<div class="pm-body"></div>
+	`);
+	$pane.on('click', '.pm-refresh', () => load_paybill_movements($pane));
+	$pane.on('change', '.pm-from, .pm-to, .pm-status', () => load_paybill_movements($pane));
+	$pane.on('click', '.pm-draft', function() {
+		let data = $(this).data();
+		frappe.require('/assets/crystal_alluminium_works/js/caw_paybill_transfer.js', () => caw_draft_transfer({
+			account: $pane.data('account'),
+			transid: String(data.transid),
+			amount: data.amount,
+			date: data.date,
+			done: () => load_paybill_movements($pane),
+		}));
+	});
+}
+
+async function load_paybill_movements($pane) {
+	let $body = $pane.find('.pm-body');
+	let serial = ($pane.data('serial') || 0) + 1;
+	$pane.data('serial', serial);
+	$body.html('<div style="padding:40px;text-align:center;color:var(--text-muted);"><span class="spinner"></span></div>');
+	try {
+		let account = (await frappe.call({
+			method: 'crystal_alluminium_works.paybill_movements.get_default_account',
+			args: { company: frappe.defaults.get_user_default('Company') },
+		})).message;
+		if (!account) {
+			$body.html(`<div class="text-muted" style="padding:24px;">${__('No account is set on the Paybill mode of payment.')}</div>`);
+			return;
+		}
+		let filters = { account: account };
+		['from', 'to'].forEach(key => {
+			let value = $pane.find(`.pm-${key}`).val();
+			if (value) filters[`${key}_date`] = value;
+		});
+		if ($pane.find('.pm-status').val()) filters.status = $pane.find('.pm-status').val();
+
+		let report = (await frappe.call({
+			method: 'frappe.desk.query_report.run',
+			args: { report_name: 'Paybill Movements', filters: filters },
+		})).message;
+		if (serial !== $pane.data('serial')) return;
+		$pane.data('account', account);
+		render_paybill_movements($body, report);
+	} catch (e) {
+		if (serial === $pane.data('serial')) {
+			$body.html(`<div class="text-muted" style="padding:24px;">${__('Could not load the Paybill movements.')}</div>`);
+		}
+	}
+}
+
+function render_paybill_movements($body, report) {
+	const esc = frappe.utils.escape_html;
+	const money = value => value ? format_currency(value, 'KES') : '';
+	const when = value => value ? frappe.datetime.str_to_user(value) : '';
+	const colours = { 'Recorded': 'green', 'Not recorded': 'red', 'Recorded more than once': 'red', 'Not yet visible': 'gray' };
+	const entries = row => {
+		if (row.entries) {
+			return row.entries.split(', ').map(entry => {
+				let [doctype, name] = entry.split('::');
+				return frappe.utils.get_form_link(doctype, name, true);
+			}).join('<br>');
+		}
+		if (row.status !== 'Not recorded' || !frappe.model.can_create('Payment Entry')) return '';
+		return `<button class="btn btn-xs btn-default pm-draft" data-transid="${esc(row.transid)}"
+			data-amount="${row.money_out}" data-date="${row.date}">${__('Create draft transfer')}</button>`;
+	};
+
+	let cards = (report.report_summary || []).map(card => `
+		<div class="pm-card"><div>${esc(card.label)}</div>
+		<div style="color:var(--${card.indicator.toLowerCase()}-600);">${esc(card.value)}</div></div>`).join('');
+	let rows = (report.result || []).map(row => `
+		<tr>
+			<td>${when(row.after_time) || when(row.date)}</td>
+			<td>${when(row.before_time)}</td>
+			<td class="num">${money(row.money_out)}</td>
+			<td><span class="indicator-pill ${colours[row.status] || 'orange'}">${__(row.status)}</span></td>
+			<td>${entries(row)}</td>
+			<td class="num">${money(row.entry_amount)}</td>
+			<td class="num">${money(row.money_in)}</td>
+		</tr>`).join('');
+
+	$body.html(`
+		<div class="pm-cards">${cards}</div>
+		<div class="pm-scroll">
+			<table class="pm-table">
+				<thead><tr>
+					<th>${__('Left After')}</th><th>${__('And Before')}</th><th class="num">${__('Money Out')}</th>
+					<th>${__('Status')}</th><th>${__('Entries')}</th><th class="num">${__('Unmatched Entry')}</th>
+					<th class="num">${__('Unexplained Money In')}</th>
+				</tr></thead>
+				<tbody>${rows || `<tr><td colspan="7" class="text-muted">${__('Nothing to show.')}</td></tr>`}</tbody>
+			</table>
+		</div>
+	`);
 }
 
 function render_account_movements_shell($pane) {
@@ -293,7 +427,6 @@ function render_account_movements_shell($pane) {
 	}
 	$pane.html(`
 		<style>
-			.am-note { color:var(--text-muted); font-size:12px; margin:0 0 14px; line-height:1.5; }
 			.am-filters { display:flex; gap:12px; align-items:end; flex-wrap:wrap; margin-bottom:16px; }
 			.am-filters label { display:block; margin-bottom:6px; color:var(--text-muted); font-size:12px; font-weight:600; }
 			.am-card { background:var(--fg-color); border:1px solid var(--border-color); border-radius:8px; box-shadow:var(--shadow-xs); overflow:hidden; margin-bottom:20px; }
@@ -307,12 +440,6 @@ function render_account_movements_shell($pane) {
 			.am-in { color:var(--green-600); } .am-out { color:var(--red-600); }
 			.am-flag { color:var(--orange-600); font-size:12px; }
 		</style>
-		<p class="am-note">
-			A live reflection of the accounts behind the payment methods. <b>Captured</b> is the money recorded as
-			Payments in sales (the only source of those figures). <b>Not captured</b> is every other posting to the
-			account in the period — journals, payment entries made outside sales, transfers, expenses — which sales
-			never saw. Opening and Closing come from the ledger; refreshes by itself every 30 seconds.
-		</p>
 		<div class="am-filters">
 			<div>
 				<label>${__('Month')}</label>

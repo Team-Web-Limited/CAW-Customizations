@@ -1802,6 +1802,7 @@ function load_glass_sheet_configs(glass_type, callback) {
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_glass_sheet_configs',
+		args: { include_cutoff: 0 },
 		callback: function (r) {
 			let rows = r.message || [];
 			window.qb_state.glass_sheet_configs[QB_SHARED_GLASS_SHEET_CONFIG_KEY] = rows;
@@ -2859,6 +2860,7 @@ function open_item_editor(page, item, is_new = false) {
 		} else {
 			frappe.call({
 				method: 'crystal_alluminium_works.api.get_glass_sheet_configs',
+				args: { include_cutoff: 0 },
 				async: false,
 				callback: function (r) {
 					item.sheet_configs = r.message || [];

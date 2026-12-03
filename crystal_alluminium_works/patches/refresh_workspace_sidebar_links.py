@@ -24,11 +24,14 @@ def _build_sidebar_items():
         {"label": "Customers", "type": "Section Break", "keep_closed": 1, "idx": 19},
         {"label": "Customer Manager", "type": "Link", "link_type": "Page", "link_to": "customer-manager", "icon": "users", "child": 1, "idx": 20},
         {"label": "Account Approvals", "type": "Link", "link_type": "Page", "link_to": "account-approvals", "icon": "shield", "child": 1, "idx": 21},
-        {"label": "Sales Portfolio", "type": "Link", "link_type": "Page", "link_to": "sales-portfolio", "icon": "briefcase", "child": 1, "idx": 22},
+        # Sales Portfolio hidden from the sidebar on 2026-12-02 (may come back). To restore, add this to
+        # workspace_sidebar/crystal_alluminium_works.json after Account Approvals and run bench migrate:
+        # {"label": "Sales Portfolio", "type": "Link", "link_type": "Page", "link_to": "sales-portfolio", "icon": "briefcase", "child": 1, "idx": 22},
         {"label": "Payments", "type": "Section Break", "keep_closed": 1, "idx": 23},
         {"label": "Payments Page", "type": "Link", "link_type": "Page", "link_to": "payments-page", "icon": "credit-card", "child": 1, "idx": 24},
         {"label": "M-Pesa Transactions", "type": "Link", "link_type": "Page", "link_to": "mpesa-transactions", "icon": "smartphone", "child": 1, "idx": 25},
         {"label": "Cheque Register", "type": "Link", "link_type": "Page", "link_to": "cheque-register", "icon": "wallet", "child": 1, "idx": 26},
+        {"label": "Paybill Movements", "type": "Link", "link_type": "Report", "link_to": "Paybill Movements", "icon": "arrow-left-right", "child": 1, "idx": 27},
     ]
 
 

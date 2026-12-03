@@ -247,18 +247,6 @@
    "type": "Link"
   },
   {
-   "child": 1,
-   "collapsible": 1,
-   "icon": "briefcase",
-   "indent": 0,
-   "keep_closed": 0,
-   "label": "Sales Portfolio",
-   "link_to": "sales-portfolio",
-   "link_type": "Page",
-   "show_arrow": 0,
-   "type": "Link"
-  },
-  {
    "child": 0,
    "collapsible": 1,
    "indent": 0,
@@ -303,9 +291,21 @@
    "link_type": "Page",
    "show_arrow": 0,
    "type": "Link"
+  },
+  {
+   "child": 1,
+   "collapsible": 1,
+   "icon": "arrow-left-right",
+   "indent": 0,
+   "keep_closed": 0,
+   "label": "Paybill Movements",
+   "link_to": "Paybill Movements",
+   "link_type": "Report",
+   "show_arrow": 0,
+   "type": "Link"
   }
  ],
- "modified": "2026-11-25 17:15:30.245155",
+ "modified": "2026-12-03 05:22:27.499444",
  "modified_by": "Administrator",
  "module": "Crystal Alluminium Works",
  "name": "Crystal Alluminium Works",

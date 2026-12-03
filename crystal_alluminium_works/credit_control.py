@@ -19,13 +19,18 @@ from frappe.utils import add_days, cint, date_diff, flt, getdate, nowdate
 PAYMENT_MUST_CLEAR = "Payment must clear"
 CURRENT_CHEQUE = "Current cheque"
 PD_CHEQUE_DAYS = (7, 15, 30, 45)
-ON_ACCOUNT_DAYS = (5, 7, 10, 14, 20, 25, 30, 35, 45, 60, 75)
+# The dropdown offers a few On account choices plus "custom days"; any number of days from 1 to
+# MAX_ON_ACCOUNT_DAYS is a valid term (is_valid_term), so older terms such as "On account 14 days"
+# keep working even though they are no longer listed.
+ON_ACCOUNT_PRESET_DAYS = (30, 60)
+CUSTOM_ON_ACCOUNT = "On account (custom days)"
+MAX_ON_ACCOUNT_DAYS = 365
 ACCOUNT_TERMS = (
     [PAYMENT_MUST_CLEAR, CURRENT_CHEQUE]
     + [f"PD cheque {days} days" for days in PD_CHEQUE_DAYS]
-    + [f"On account {days} days" for days in ON_ACCOUNT_DAYS]
+    + [f"On account {days} days" for days in ON_ACCOUNT_PRESET_DAYS]
+    + [CUSTOM_ON_ACCOUNT]
 )
-ACCOUNT_TERM_OPTIONS = "\n" + "\n".join(ACCOUNT_TERMS)
 # Existing Invoice Customers were releasing on credit before terms existed; the backfill keeps
 # them doing so (patches/backfill_account_terms) until Accounts sets each one properly.
 LEGACY_INVOICE_CUSTOMER_TERM = "On account 30 days"
@@ -77,6 +82,25 @@ class CreditControlBlock(frappe.ValidationError):
 # Terms
 
 
+def is_valid_term(term):
+    """A term that may be stored: one of the fixed terms, or On account for 1 to MAX_ON_ACCOUNT_DAYS
+    days. The "custom days" dropdown entry is a picker choice, never a stored term."""
+    term = (term or "").strip()
+    if term in (PAYMENT_MUST_CLEAR, CURRENT_CHEQUE) or term in [f"PD cheque {d} days" for d in PD_CHEQUE_DAYS]:
+        return True
+    match = re.match(r"^On account (\d+) days$", term)
+    return bool(match) and 1 <= cint(match.group(1)) <= MAX_ON_ACCOUNT_DAYS
+
+
+def assert_valid_term(term):
+    if not is_valid_term(term):
+        frappe.throw(
+            f"Unknown account term {frappe.bold(term or 'blank')}. For a custom credit period use "
+            f"On account with 1 to {MAX_ON_ACCOUNT_DAYS} days.",
+            title="Account term",
+        )
+
+
 def parse_term(term):
     """{"group": "cash" | "cheque" | "pd_cheque" | "on_account", "days": int} for a term label.
     A blank or unknown term reads as Payment must clear — the safest term there is."""
@@ -91,6 +115,37 @@ def parse_term(term):
 
 def is_on_account(term):
     return parse_term(term)["group"] == "on_account"
+
+
+def derive_status_label(status, billing_type, term, limit, documents_complete=None, overdue=0):
+    """The credit status wording staff see, worked out from the stored status and the account itself,
+    so it says where the credit account really stands. The stored status is never changed by this.
+
+      On hold                                        -> Disabled
+      Pending documents, every document checked      -> Pending approval  (waiting on an Admin)
+      Pending documents, something still missing     -> Pending documents
+      Active Invoice Customer with a term or limit   -> Credit approved
+      Active Invoice Customer, no credit term/limit  -> No credit
+      ... and still owing past-due amounts           -> No credit – balance owing
+      Active Cash Customer                           -> No credit
+    Returns (label, tone); tone is green, red, orange, blue or grey."""
+    status = status or STATUS_ACTIVE
+    if status == STATUS_ON_HOLD:
+        return "Disabled", "red"
+    if status == STATUS_PENDING_DOCUMENTS:
+        if documents_complete:
+            return "Pending approval", "orange"
+        return STATUS_PENDING_DOCUMENTS, "orange"
+    if status == STATUS_ACTIVE:
+        if billing_type != "Invoice Customer":
+            return "No credit", "grey"
+        has_credit = (term or PAYMENT_MUST_CLEAR) != PAYMENT_MUST_CLEAR or flt(limit) > 0
+        if has_credit:
+            return "Credit approved", "green"
+        if flt(overdue) >= TOLERANCE:
+            return "No credit – balance owing", "orange"
+        return "No credit", "blue"
+    return status, "grey"
 
 
 def get_settings():
@@ -456,6 +511,10 @@ def validate_customer(doc, before):
             title="Pending documents",
         )
 
+    # The term is free text now (any On account days), so it is checked here whichever screen set it.
+    if (before.get("custom_account_term") or "") != (doc.get("custom_account_term") or "") and doc.get("custom_account_term"):
+        assert_valid_term(doc.custom_account_term)
+
     billing_changed = before.get("custom_customer_billing_type") != doc.get("custom_customer_billing_type")
     reason = doc.flags.account_change_reason
     for fieldname, label in ACCOUNT_CONTROL_FIELDS.items():
@@ -520,7 +579,51 @@ def get_account_summary(customer):
         or not missing_documents(frappe.get_doc("Customer", customer))
     )
     summary["documents_complete"] = documents_complete
-    summary["can_edit_controls"] = _has_accounts_role() and documents_complete
+
+    # What the Account panel offers follows where the account is in its life, so the right button
+    # is always the next step: Apply for Credit Account -> (application open) -> Edit Account
+    # Controls once an Admin has approved it. "Qualified" is read off the account itself: an
+    # Invoice Customer who is not waiting on an application and holds a credit term or a limit.
+    stored = frappe.db.get_value(
+        "Customer", customer, ["custom_account_status", "custom_account_term", "custom_account_limit"], as_dict=True
+    ) or {}
+    is_invoice = summary.get("billing_type") == "Invoice Customer"
+    application_pending = stored.get("custom_account_status") == STATUS_PENDING_DOCUMENTS
+    qualified = (
+        is_invoice
+        and not application_pending
+        and ((stored.get("custom_account_term") or PAYMENT_MUST_CLEAR) != PAYMENT_MUST_CLEAR or flt(stored.get("custom_account_limit")) > 0)
+    )
+    summary["status_label"], summary["status_tone"] = derive_status_label(
+        stored.get("custom_account_status"),
+        summary.get("billing_type"),
+        stored.get("custom_account_term"),
+        stored.get("custom_account_limit"),
+        documents_complete,
+        summary.get("overdue"),
+    )
+    summary["can_approve_account"] = ADMIN_ROLE in frappe.get_roles()
+    summary["application_pending"] = application_pending
+    # Documents all checked but never formally applied: the Admin can approve it straight away.
+    summary["awaiting_admin"] = is_invoice and not qualified and not application_pending and stored.get("custom_account_status") == STATUS_ACTIVE and documents_complete
+    summary["credit_qualified"] = qualified
+    summary["can_apply_credit"] = (
+        is_invoice
+        and not qualified
+        and documents_complete
+        and stored.get("custom_account_status") == STATUS_ACTIVE
+        and bool(frappe.has_permission("Customer", "write", customer))
+    )
+    # Pause / Resume: for Accounts, only where there is credit to pause: an open application or a
+    # limit above zero. An account already on hold keeps its Resume button.
+    summary["can_manage_hold"] = _has_accounts_role() and (
+        application_pending
+        or flt(stored.get("custom_account_limit")) > 0
+        or stored.get("custom_account_status") == STATUS_ON_HOLD
+    )
+    # Edit only once the approval process is over; while an application is open the next step is
+    # finishing it, not editing.
+    summary["can_edit_controls"] = _has_accounts_role() and documents_complete and not application_pending
     summary["can_change_introduced_by"] = ADMIN_ROLE in frappe.get_roles() or not values.get(INTRODUCED_BY_FIELD)
     summary["pending_approvals"] = frappe.db.count("CAW Credit Approval", {"customer": customer, "status": "Pending"})
     return summary
@@ -530,6 +633,8 @@ def get_account_summary(customer):
 def get_account_options():
     return {
         "terms": ACCOUNT_TERMS,
+        "custom_term": CUSTOM_ON_ACCOUNT,
+        "max_on_account_days": MAX_ON_ACCOUNT_DAYS,
         "statuses": ACCOUNT_STATUS_OPTIONS.split("\n"),
         "contact_roles": list(CONTACT_ROLES),
         "is_accounts": _has_accounts_role(),
@@ -545,14 +650,24 @@ def update_account_controls(customer, term=None, limit=None, status=None, hold_r
         frappe.throw("Give a reason for the change; it is kept on the account's history.")
     doc = frappe.get_doc("Customer", customer)
     if term is not None:
-        if term not in ACCOUNT_TERMS:
-            frappe.throw(f"Unknown account term {frappe.bold(term)}.")
+        assert_valid_term(term)
         if doc.custom_customer_billing_type != "Invoice Customer" and term != PAYMENT_MUST_CLEAR:
             frappe.throw("Cash customers always pay on <b>Payment must clear</b>. Convert them to an Invoice Customer first.")
         doc.custom_account_term = term
     if limit is not None:
         if flt(limit) < 0:
             frappe.throw("The account limit can't be negative.")
+        if flt(limit) > flt(doc.custom_account_limit):
+            # A bigger limit may bring in extra paperwork (e.g. a bank or trade reference above the
+            # threshold in CAW Credit Settings); it has to be on file and approved first.
+            from crystal_alluminium_works.customer_documents import missing_documents
+
+            missing = missing_documents(doc, limit=flt(limit))
+            if missing:
+                frappe.throw(
+                    "Before raising the limit to " + frappe.utils.fmt_money(flt(limit)) + ", upload and approve:<br>• " + "<br>• ".join(missing),
+                    title="Documents needed",
+                )
         doc.custom_account_limit = flt(limit)
     if status is not None:
         if status not in ACCOUNT_STATUS_OPTIONS.split("\n"):
@@ -613,8 +728,7 @@ def override_job_term(job_card, term, reason):
     reason = (reason or "").strip()
     if not reason:
         frappe.throw("Give a reason for changing this job's term.")
-    if term not in ACCOUNT_TERMS:
-        frappe.throw(f"Unknown account term {frappe.bold(term)}.")
+    assert_valid_term(term)
     card = frappe.get_doc("CAW Job Card", job_card)
     if card.payment_mode == "Cash Customer" and term != PAYMENT_MUST_CLEAR:
         frappe.throw("A cash job card always runs on <b>Payment must clear</b>.")
@@ -684,9 +798,11 @@ def _approval_needs_admin(doc):
 
 
 @frappe.whitelist()
-def get_credit_approvals(status="Pending", limit=100):
+def get_credit_approvals(status="Pending", limit=100, customer=None):
     _assert_accounts()
     filters = {"status": status} if status in ("Pending", "Approved", "Rejected", "Used") else {"status": ["!=", "Pending"]}
+    if customer:
+        filters["customer"] = customer
     rows = frappe.get_all(
         "CAW Credit Approval",
         filters=filters,

@@ -298,7 +298,7 @@ async function get_sheet_builder_details(item, glass_type) {
 
 	let configured_sheets = await frappe.call({
 		method: 'crystal_alluminium_works.api.get_glass_sheet_configs',
-		args: { glass_type: glass_type || 'Ordinary' }
+		args: { glass_type: glass_type || 'Ordinary', include_cutoff: 0 }
 	});
 	let rows = configured_sheets.message || [];
 	let matching_sheet = rows.find(row => flt(row.sft || 0) && flt(item.qty || 0) % flt(row.sft || 0) === 0) || rows[0] || {};
@@ -1187,9 +1187,6 @@ function open_bill_to_organisation_dialog(page, doc) {
 			{ fieldtype: 'Data', fieldname: 'contact_name', label: __('Contact Name'), default: contact_name },
 			{ fieldtype: 'Column Break' },
 			{ fieldtype: 'Data', fieldname: 'contact_phone', label: __('Contact Phone'), default: contact_phone, description: __('10 digits, e.g. 0712345678') },
-			{ fieldtype: 'Section Break' },
-			{ fieldtype: 'Check', fieldname: 'register_invoice_customer', label: __('Also register as an Invoice Customer'),
-			  description: __('For future quotations to this organisation on invoice terms. This quotation stays a cash sale. A Cash Customer with this KRA PIN is converted instead.') }
 		],
 		primary_action_label: __('Save'),
 		primary_action(values) {
@@ -1210,8 +1207,7 @@ function open_bill_to_organisation_dialog(page, doc) {
 				bill_to_pin: values.bill_to_pin || '',
 				bill_to_phone: values.bill_to_phone || '',
 				contact_name: values.contact_name || '',
-				contact_phone: values.contact_phone || '',
-				register_invoice_customer: values.register_invoice_customer ? 1 : 0
+				contact_phone: values.contact_phone || ''
 			},
 			freeze: true,
 			callback(r) {
@@ -1222,17 +1218,6 @@ function open_bill_to_organisation_dialog(page, doc) {
 					message: values.bill_to_name ? __('Now billed to {0}', [frappe.utils.escape_html(values.bill_to_name)]) : __('Billed to the walk-in again'),
 					indicator: 'green'
 				});
-				if (result.mode === 'invoice_start') {
-					// First-time customer: their drafts moved to the organisation as invoice quotations.
-					frappe.msgprint({
-						title: __('Invoice Customer'),
-						indicator: 'green',
-						message: `<p>${frappe.utils.escape_html(result.registered.message)}</p>
-							<p>${(result.quotations || []).length} draft quotation(s) moved to it as invoice quotations: ${(result.quotations || []).map(frappe.utils.escape_html).join(', ')}</p>`
-					});
-				} else if (result.registered && result.registered.message) {
-					frappe.msgprint({ title: __('Invoice Customer'), indicator: 'green', message: frappe.utils.escape_html(result.registered.message) });
-				}
 				render_quotation_dashboard(page, doc.name, page.wrapper);
 			}
 		});

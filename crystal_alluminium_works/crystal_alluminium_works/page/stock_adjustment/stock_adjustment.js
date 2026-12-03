@@ -9,7 +9,13 @@ frappe.pages['stock_adjustment'].on_page_load = function(wrapper) {
 
 	page.se_options = { warehouses: [], sheet_sizes: [], default_warehouse: 'Stores - CA' };
 	page.se_sheet_map = {};
-	page.adjustment_items = [];
+	page.adjustment_items = [];   // the rows on screen (one page)
+	page.item_cache = {};         // every item seen for the current filters, edits included
+	page.context = null;          // "warehouse|group|date|time" the cache belongs to
+	page.page_start = 0;
+	page.page_length = 50;
+	page.total = 0;
+	page.load_seq = 0;
 
 	page.set_secondary_action('Back to Dashboard', function() {
 		frappe.set_route('crystal-aluminium-wo');
@@ -60,14 +66,55 @@ function is_sheet_tracked_glass(page, item) {
 }
 
 function bind_events(page) {
-	$(page.body).on('click', '.sa-load-btn', function() {
-		load_items(page);
+	// The table follows the three filters: no Load button. Changing one discards counts typed
+	// against the old balances, so ask first if there are any.
+	$(page.body).on('change', '.sa-warehouse, .sa-item-group, .sa-posting-date, .sa-posting-time', function() {
+		let $el = $(this);
+		let today = frappe.datetime.get_today();
+		if ($el.hasClass('sa-posting-date') && !$el.val()) $el.val(today);
+		let f = current_filters(page);
+		if (is_future_moment(f.posting_date, f.posting_time)) {
+			frappe.msgprint('Posting Date and Time cannot be in the future.');
+			restore_filters(page);
+			return;
+		}
+		if (has_unsaved_edits(page)) {
+			frappe.confirm(
+				'You have counts that are not submitted. Changing the filters discards them. Continue?',
+				() => load_items(page, 0),
+				() => restore_filters(page)
+			);
+		} else {
+			load_items(page, 0);
+		}
+	});
+
+	// Search narrows the list but keeps counts already typed, so it is not a filter change.
+	let search_timer;
+	$(page.body).on('input', '.sa-search', function() {
+		clearTimeout(search_timer);
+		search_timer = setTimeout(() => load_items(page, 0, true), 300);
+	});
+
+	$(page.body).on('click', '.sa-prev-btn', function() {
+		load_items(page, Math.max(page.page_start - page.page_length, 0), true);
+	});
+	$(page.body).on('click', '.sa-next-btn', function() {
+		load_items(page, page.page_start + page.page_length, true);
+	});
+	$(page.body).on('change', '.sa-page-length', function() {
+		page.page_length = cint($(this).val()) || 50;
+		load_items(page, 0, true);
 	});
 
 	$(page.body).on('click', '.sa-download-btn', function() {
+		let [warehouse, item_group, posting_date, posting_time] = (page.context || '|||').split('|');
 		let params = new URLSearchParams({
-			item_group: page.loaded_group,
-			warehouse: page.loaded_warehouse
+			search: $(page.body).find('.sa-search').val() || '',
+			item_group: item_group,
+			warehouse: warehouse,
+			posting_date: posting_date,
+			posting_time: posting_time
 		});
 		window.open('/api/method/crystal_alluminium_works.crystal_alluminium_works.page.stock_adjustment.stock_adjustment.download_adjustment_sheet?' + params.toString());
 	});
@@ -262,45 +309,135 @@ function apply_glass_row_update(page, $row, item) {
 	update_qty_diff_display($row, item);
 }
 
-function load_items(page) {
-	let item_group = $(page.body).find('.sa-item-group').val();
-	let warehouse = $(page.body).find('.sa-warehouse').val();
-	
-	if (!item_group || !warehouse) {
-		frappe.msgprint('Please select both Warehouse and Item Group.');
+function current_filters(page) {
+	return {
+		item_group: $(page.body).find('.sa-item-group').val(),
+		warehouse: $(page.body).find('.sa-warehouse').val(),
+		posting_date: $(page.body).find('.sa-posting-date').val() || frappe.datetime.get_today(),
+		posting_time: $(page.body).find('.sa-posting-time').val() || '',
+		search: ($(page.body).find('.sa-search').val() || '').trim()
+	};
+}
+
+// A time is only meaningful with a date; blank time means "now" for today and end of day for a
+// past date, which the server works out.
+function is_future_moment(date, time) {
+	if (date > frappe.datetime.get_today()) return true;
+	return !!time && date === frappe.datetime.get_today() && time > frappe.datetime.now_time();
+}
+
+function describe_moment(date, time) {
+	let d = frappe.datetime.str_to_user(date);
+	if (time) return `${d} ${time}`;
+	return date < frappe.datetime.get_today() ? `the end of ${d}` : d;
+}
+
+function has_unsaved_edits(page) {
+	return Object.values(page.item_cache).some(item =>
+		(item.new_qty !== null && item.new_qty !== undefined) || Object.keys(item.sheet_edits || {}).length
+	);
+}
+
+// Put the dropdowns back to what the table on screen was loaded with (the user said "no").
+function restore_filters(page) {
+	if (!page.context) return;
+	let [warehouse, item_group, posting_date, posting_time] = page.context.split('|');
+	$(page.body).find('.sa-warehouse').val(warehouse);
+	$(page.body).find('.sa-item-group').val(item_group);
+	$(page.body).find('.sa-posting-date').val(posting_date);
+	$(page.body).find('.sa-posting-time').val(posting_time);
+}
+
+// One page at a time. `keep_edits` is true for Previous/Next/page size, where the filters are
+// unchanged and counts typed on other pages must survive; a filter change starts clean.
+function load_items(page, start, keep_edits) {
+	let f = current_filters(page);
+	if (!f.item_group || !f.warehouse) {
+		page.context = null;
+		page.item_cache = {};
+		page.adjustment_items = [];
+		render_empty(page, 'Select Warehouse and Item Group to load items.');
 		return;
 	}
-	
+
+	let context = [f.warehouse, f.item_group, f.posting_date, f.posting_time].join('|');
+	if (!keep_edits || context !== page.context) {
+		page.item_cache = {};
+		start = 0;
+	}
+
+	// A slow answer to an earlier choice must not overwrite a later one.
+	let seq = ++page.load_seq;
 	frappe.call({
 		method: 'crystal_alluminium_works.crystal_alluminium_works.page.stock_adjustment.stock_adjustment.get_items_for_adjustment',
 		args: {
-			item_group: item_group,
-			warehouse: warehouse
+			item_group: f.item_group,
+			warehouse: f.warehouse,
+			posting_date: f.posting_date,
+			posting_time: f.posting_time,
+			search: f.search,
+			start: start,
+			page_length: page.page_length
 		},
 		freeze: true,
 		freeze_message: 'Loading items...',
 		callback: function(r) {
-			page.adjustment_items = r.message || [];
-			// Download exports the list as loaded, not whatever the dropdowns say now.
-			page.loaded_group = item_group;
-			page.loaded_warehouse = warehouse;
-			$(page.body).find('.sa-download-btn').prop('disabled', !page.adjustment_items.length);
-			render_grid(page, item_group);
+			if (seq !== page.load_seq) return;
+			let data = r.message || { items: [], total: 0 };
+			page.context = context;
+			page.page_start = start;
+			page.total = data.total;
+			// Items already counted on an earlier visit to this page keep their edits.
+			page.adjustment_items = (data.items || []).map(item => {
+				if (!page.item_cache[item.item_code]) page.item_cache[item.item_code] = item;
+				return page.item_cache[item.item_code];
+			});
+			$(page.body).find('.sa-download-btn').prop('disabled', !data.total);
+			render_grid(page, f.item_group, f.posting_date, f.posting_time);
 		}
 	});
 }
 
-function render_grid(page, item_group) {
+function render_empty(page, message) {
+	$(page.body).find('.sa-rows-body').html(
+		`<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-muted);">${frappe.utils.escape_html(message)}</td></tr>`
+	);
+	$(page.body).find('.sa-pager').hide();
+	$(page.body).find('.sa-asof-note').hide();
+	$(page.body).find('.sa-submit-btn').prop('disabled', true);
+	$(page.body).find('.sa-download-btn').prop('disabled', true);
+}
+
+function render_pager(page) {
+	let from = page.total ? page.page_start + 1 : 0;
+	let to = Math.min(page.page_start + page.page_length, page.total);
+	let $pager = $(page.body).find('.sa-pager');
+	$pager.find('.sa-pager-info').text(`${from}–${to} of ${page.total}`);
+	$pager.find('.sa-prev-btn').prop('disabled', page.page_start <= 0);
+	$pager.find('.sa-next-btn').prop('disabled', to >= page.total);
+	$pager.find('.sa-page-length').val(String(page.page_length));
+	$pager.css('display', page.total > 0 ? 'flex' : 'none');
+}
+
+function render_grid(page, item_group, posting_date, posting_time) {
 	let $body = $(page.body).find('.sa-rows-body');
 	$body.empty();
 	
 	let is_glass = item_group === 'Glass';
-	
+	// Back-dated, or today at an earlier time than now.
+	let is_past = !!posting_date && (posting_date < frappe.datetime.get_today() || !!posting_time);
+	let as_of_label = is_past ? `Qty on ${describe_moment(posting_date, posting_time)}` : 'Current Qty';
+	$(page.body).find('.sa-asof-note')
+		.toggle(!!is_past)
+		.text(is_past
+			? `Showing stock as at ${describe_moment(posting_date, posting_time)}. The adjustment is posted at that moment, and movements after it stay as they are, so later balances shift by the difference.`
+			: '');
+
 	let thead_html = `
 		<tr>
 			<th style="text-align:left;">Item</th>
 			<th style="text-align:left; width:100%;">Description</th>
-			<th style="text-align:right; white-space:nowrap;">Current Qty</th>
+			<th style="text-align:right; white-space:nowrap;">${as_of_label}</th>
 			${is_glass ? `
 			<th style="text-align:right; white-space:nowrap;" class="sa-col-glass">Current Sheets</th>
 			<th style="text-align:left; white-space:nowrap;" class="sa-col-glass">Sheet Sizes</th>
@@ -315,8 +452,9 @@ function render_grid(page, item_group) {
 	
 	if (!page.adjustment_items.length) {
 		let cols = is_glass ? 9 : 6;
-		$body.html(`<tr><td colspan="${cols}" style="text-align:center;padding:24px;color:var(--text-muted);">No active stock items found for this group.</td></tr>`);
+		$body.html(`<tr><td colspan="${cols}" style="text-align:center;padding:24px;color:var(--text-muted);">${($(page.body).find('.sa-search').val() || '').trim() ? 'No items match your search.' : 'No active stock items found for this group.'}</td></tr>`);
 		$(page.body).find('.sa-submit-btn').prop('disabled', true);
+		render_pager(page);
 		return;
 	}
 	
@@ -329,7 +467,7 @@ function render_grid(page, item_group) {
 		let glass_cols = '';
 		if (is_glass) {
 			item.sheet_balance = item.sheet_balance || {};
-			item.sheet_edits = {};
+			item.sheet_edits = item.sheet_edits || {};
 
 			if (is_sheet_row) {
 				let total_current_sheets = 0;
@@ -366,7 +504,17 @@ function render_grid(page, item_group) {
 				<td style="padding:10px 14px;">${frappe.utils.escape_html(item.stock_uom)}</td>
 			</tr>
 		`);
+
+		// Back on a page already counted: show what was typed.
+		let $row = $body.find('tr').last();
+		if (is_sheet_row && Object.keys(item.sheet_edits || {}).length) {
+			apply_glass_row_update(page, $row, item);
+		} else if (!is_sheet_row && item.new_qty !== null && item.new_qty !== undefined) {
+			$row.find('.sa-input-new-qty').val(item.new_qty);
+			update_qty_diff_display($row, item);
+		}
 	});
+	render_pager(page);
 }
 
 function submit_reconciliation(page) {
@@ -374,13 +522,21 @@ function submit_reconciliation(page) {
 	let item_group = $(page.body).find('.sa-item-group').val();
 	let is_glass = item_group === 'Glass';
 	let posting_date = $(page.body).find('.sa-posting-date').val() || frappe.datetime.get_today();
-	if (posting_date > frappe.datetime.get_today()) {
-		frappe.msgprint('Posting Date cannot be in the future.');
+	let posting_time = $(page.body).find('.sa-posting-time').val() || '';
+	// What was counted is tied to the filters the table was loaded with, not whatever the
+	// dropdowns say now.
+	if (page.context && page.context !== [warehouse, item_group, posting_date, posting_time].join('|')) {
+		frappe.msgprint('The filters changed since the items were loaded. Reload before submitting.');
+		return;
+	}
+	if (is_future_moment(posting_date, posting_time)) {
+		frappe.msgprint('Posting Date and Time cannot be in the future.');
 		return;
 	}
 
 	let modified_items = [];
-	page.adjustment_items.forEach(item => {
+	// Every page counted, not only the one on screen.
+	Object.values(page.item_cache).forEach(item => {
 		if (is_sheet_tracked_glass(page, item)) {
 			// Sent as absolute per-size targets, not net qty: two sizes on the same
 			// item can shift in opposite directions and cancel out in total SFT while
@@ -414,7 +570,7 @@ function submit_reconciliation(page) {
 		return;
 	}
 
-	frappe.confirm(`Submit Stock ${is_glass ? 'Adjustment' : 'Reconciliation'} for ${modified_items.length} item(s)${posting_date !== frappe.datetime.get_today() ? ' dated ' + frappe.datetime.str_to_user(posting_date) : ''}?`, function() {
+	frappe.confirm(`Submit Stock ${is_glass ? 'Adjustment' : 'Reconciliation'} for ${modified_items.length} item(s)${(posting_date !== frappe.datetime.get_today() || posting_time) ? ' dated ' + describe_moment(posting_date, posting_time) : ''}?`, function() {
 		frappe.call({
 			method: 'crystal_alluminium_works.crystal_alluminium_works.page.stock_adjustment.stock_adjustment.submit_stock_reconciliation',
 			args: {
@@ -422,6 +578,7 @@ function submit_reconciliation(page) {
 					warehouse: warehouse,
 					item_group: item_group,
 					posting_date: posting_date,
+					posting_time: posting_time,
 					items: modified_items
 				})
 			},
@@ -430,7 +587,8 @@ function submit_reconciliation(page) {
 			callback: function(r) {
 				if (!r.exc && r.message) {
 					frappe.show_alert({ message: `Stock ${is_glass ? 'Entry' : 'Reconciliation'} created: ${r.message}`, indicator: 'green' });
-					load_items(page);
+					page.item_cache = {};
+					load_items(page, page.page_start, true);
 				}
 			}
 		});
@@ -446,7 +604,11 @@ function get_stock_adjustment_html() {
 		.sa-grid { display: flex; gap: 16px; align-items: flex-end; }
 		.sa-field { flex: 1; max-width: 300px; }
 		.sa-field label { display:block; font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.4px; }
+		/* Fixed height, so the page does not jump as pages of different length load; the header
+		   stays put while the rows scroll. */
+		.sa-table-wrap { padding: 0; overflow: auto; height: calc(100vh - 360px); min-height: 320px; }
 		.sa-table { width: 100%; border-collapse: collapse; }
+		.sa-table thead th { position: sticky; top: 0; z-index: 1; }
 		.sa-table thead th { padding: 10px 14px; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--border-color); background: var(--subtle-fg); }
 		.sa-table tbody tr:not(:last-child) td { border-bottom: 1px solid var(--border-color); }
 		.sa-header { display:flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
@@ -463,17 +625,25 @@ function get_stock_adjustment_html() {
 					<select class="form-control sa-item-group"></select>
 				</div>
 				<div class="sa-field">
+					<label>Search</label>
+					<input type="text" class="form-control sa-search" placeholder="Item or description" autocomplete="off">
+				</div>
+				<div class="sa-field">
 					<label>Posting Date</label>
 					<input type="date" class="form-control sa-posting-date" max="${frappe.datetime.get_today()}" value="${frappe.datetime.get_today()}">
 				</div>
+				<div class="sa-field" style="max-width:150px;">
+					<label>Posting Time</label>
+					<input type="time" step="1" class="form-control sa-posting-time" title="Leave blank for now (today) or end of day (a past date)">
+				</div>
 				<div>
-					<button class="btn btn-primary sa-load-btn">Load Items</button>
-					<button class="btn btn-default sa-download-btn" disabled style="margin-left:6px;">Download</button>
+					<button class="btn btn-primary sa-download-btn" disabled>Download</button>
 				</div>
 			</div>
+			<div class="sa-asof-note text-muted" style="display:none;margin-top:12px;font-size:12px;"></div>
 		</div>
 
-		<div class="sa-card" style="padding:0;overflow:auto;max-height:600px;">
+		<div class="sa-card sa-table-wrap">
 			<table class="sa-table">
 				<thead>
 					<tr>
@@ -491,7 +661,17 @@ function get_stock_adjustment_html() {
 			</table>
 		</div>
 
-		<div style="text-align:right;">
+		<div style="display:flex;justify-content:space-between;align-items:center;">
+			<div class="sa-pager" style="display:none;align-items:center;gap:8px;">
+				<button class="btn btn-default btn-sm sa-prev-btn">Previous</button>
+				<span class="sa-pager-info text-muted" style="font-size:12px;min-width:80px;text-align:center;"></span>
+				<button class="btn btn-default btn-sm sa-next-btn">Next</button>
+				<select class="form-control input-sm sa-page-length" style="width:auto;margin-left:8px;">
+					<option value="20">20 / page</option>
+					<option value="50" selected>50 / page</option>
+					<option value="100">100 / page</option>
+				</select>
+			</div>
 			<button class="btn btn-primary sa-submit-btn" disabled>Submit Reconciliation</button>
 		</div>
 	</div>
