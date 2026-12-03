@@ -3,7 +3,8 @@
 // The three tiles at the top are the overview and the tabs at once: how many items sit at each step,
 // and a click shows them. One-time limit / overdue override requests are decided on the customer's page
 // in Customer Manager, not here.
-// Data: customer_documents.get_approvals_overview (one call).
+// Data: customer_documents.get_approvals_overview. It returns the three tab counts and one page (30) of
+// the open tab's rows; the next 30 are appended as the end of the list scrolls into view.
 frappe.pages['account-approvals'].on_page_load = function (wrapper) {
 	let page = frappe.ui.make_app_page({
 		parent: wrapper,
@@ -62,7 +63,10 @@ frappe.pages['account-approvals'].on_page_load = function (wrapper) {
 	let $body = $(page.body);
 	$body.on('click', '[data-tab]', function () {
 		page.aa_tab = $(this).attr('data-tab');
-		render_account_approvals(page);
+		load_account_approvals(page);
+	});
+	$body.on('click', '.aa-load-more', function () {
+		load_account_approvals(page, (page.aa_state || {}).page + 1);
 	});
 	$body.on('click', '[data-toggle-docs]', function () {
 		let customer = $(this).attr('data-toggle-docs');
@@ -115,41 +119,57 @@ function aa_attr(value) { return frappe.utils.escape_html(value || ''); }
 function aa_money(value) { return format_currency(value || 0); }
 function aa_date(value) { return value ? frappe.datetime.str_to_user(value) : '-'; }
 
-async function load_account_approvals(page) {
+// Page 1 (re)loads the open tab and its counts; later pages append rows to it. An unchosen tab is
+// picked by the server: the first step with work waiting, nearest the decision first.
+async function load_account_approvals(page, page_no) {
+	page_no = page_no || 1;
+	let state = page.aa_state = page.aa_state || { page: 1, has_next: false, loading: false, request_id: 0, total_count: 0 };
+	let append = page_no > 1;
+	if (append && (state.loading || !state.has_next)) return;
+	let request_id = ++state.request_id;
+	state.loading = true;
 	let $content = $(page.body).find('.aa-content');
 	if (!page.aa_data) $content.html('<div class="aa-empty">Loading...</div>');
-	page.aa_data = (await frappe.xcall('crystal_alluminium_works.customer_documents.get_approvals_overview')) || {};
+	if (append) render_account_approvals(page);
+
+	let result;
+	try {
+		result = (await frappe.xcall('crystal_alluminium_works.customer_documents.get_approvals_overview', {
+			tab: page.aa_tab || 'auto',
+			page: page_no,
+			page_length: 30,
+		})) || {};
+	} catch (e) {
+		if (request_id === state.request_id) {
+			state.loading = false;
+			if (page.aa_data) render_account_approvals(page);
+		}
+		throw e;
+	}
+	if (request_id !== state.request_id) return;
+	state.loading = false;
+	state.page = result.page || page_no;
+	state.has_next = !!result.has_next;
+	state.total_count = result.total_count || 0;
+	page.aa_tab = result.tab;
+	page.aa_rows = append ? (page.aa_rows || []).concat(result.rows || []) : (result.rows || []);
+	page.aa_data = result;
 	if (window.CAWApprovalBadge) window.CAWApprovalBadge.refresh();
 	render_account_approvals(page);
 }
 
-function aa_groups(page) {
-	let d = page.aa_data || {};
-	let apps = d.applications || [];
-	return {
-		sales: apps.filter(a => a.stage !== 'ready'),
-		accounts_docs: d.documents || [],
-		ready: apps.filter(a => a.stage === 'ready'),
-	};
-}
-
 function render_account_approvals(page) {
 	let d = page.aa_data || {};
-	let g = aa_groups(page);
-	let late = g.sales.filter(a => a.late).length;
+	let c = d.counts || {};
+	let rows = page.aa_rows || [];
 	let tiles = [
-		{ key: 'sales', step: '1 · Sales', label: 'Collecting documents', count: g.sales.length,
-		  sub: late ? `${late} past the deadline` : (g.sales.length ? 'Within the deadline' : ''), bad: !!late },
-		{ key: 'docs', step: '2 · Accounts', label: 'Documents to approve', count: g.accounts_docs.length,
-		  sub: g.accounts_docs.length ? 'All uploaded, waiting for approval' : 'Opens once Sales has all documents', locked: !g.accounts_docs.length },
-		{ key: 'ready', step: '3 · Admin', label: 'Ready to approve', count: g.ready.length,
-		  sub: g.ready.length ? (d.is_admin ? 'Your decision' : 'Waiting for an Admin') : '', alert: g.ready.length > 0 },
+		{ key: 'sales', step: '1 · Sales', label: 'Collecting documents', count: c.sales || 0,
+		  sub: c.late ? `${c.late} past the deadline` : (c.sales ? 'Within the deadline' : ''), bad: !!c.late },
+		{ key: 'docs', step: '2 · Accounts', label: 'Documents to approve', count: c.docs || 0,
+		  sub: c.docs ? 'All uploaded, waiting for approval' : 'Opens once Sales has all documents', locked: !c.docs },
+		{ key: 'ready', step: '3 · Admin', label: 'Ready to approve', count: c.ready || 0,
+		  sub: c.ready ? (d.is_admin ? 'Your decision' : 'Waiting for an Admin') : '', alert: (c.ready || 0) > 0 },
 	];
-	if (!page.aa_tab) {
-		// Open on the first step that has something waiting, nearest the decision first.
-		let first = ['ready', 'docs', 'sales'].find(key => tiles.find(t => t.key === key).count);
-		page.aa_tab = first || 'ready';
-	}
 	$(page.body).find('.aa-tiles').html(tiles.map(t => `
 		<button type="button" class="aa-tile ${page.aa_tab === t.key ? 'active' : ''}" data-tab="${t.key}"${t.locked ? ' disabled style="opacity:.55;cursor:not-allowed;"' : ''}>
 			<div class="aa-tile-step">${t.step}</div>
@@ -159,10 +179,28 @@ function render_account_approvals(page) {
 		</button>`).join(''));
 
 	let html = '';
-	if (page.aa_tab === 'ready') html = aa_ready_html(page, g.ready);
-	else if (page.aa_tab === 'docs') html = aa_docs_html(page, g.accounts_docs);
-	else html = aa_sales_html(page, g.sales);
+	if (page.aa_tab === 'ready') html = aa_ready_html(page, rows);
+	else if (page.aa_tab === 'docs') html = aa_docs_html(page, rows);
+	else html = aa_sales_html(page, rows);
+
+	let state = page.aa_state || {};
+	if (rows.length) {
+		let status = state.loading ? 'Loading more...' : `Showing ${rows.length} of ${state.total_count || rows.length}`;
+		html += `<div class="aa-muted" style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 4px;">
+			<span>${status}</span>
+			${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm aa-load-more">Load more</button>' : ''}
+		</div><div class="aa-sentinel" style="height:1px;"></div>`;
+	}
 	$(page.body).find('.aa-content').html(html);
+
+	// The sentinel is re-created on every render, so watch the new one.
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.aa-sentinel',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_account_approvals(page, state.page + 1),
+		});
+	}
 }
 
 // ── Step 3: ready to approve ─────────────────────────────────────────────────────────────────
@@ -276,7 +314,7 @@ function aa_sales_html(page, apps) {
 // ── Decisions on a credit application ────────────────────────────────────────────────────────
 function approve_application(page, customer) {
 	let data = page.aa_data || {};
-	let a = (data.applications || []).find(x => x.customer === customer);
+	let a = (page.aa_rows || []).find(x => x.customer === customer);
 	if (!a) return;
 	let dialog = new frappe.ui.Dialog({
 		title: `Approve ${a.customer_name}`,
@@ -306,7 +344,7 @@ function approve_application(page, customer) {
 }
 
 function decline_application(page, customer) {
-	let a = ((page.aa_data || {}).applications || []).find(x => x.customer === customer);
+	let a = (page.aa_rows || []).find(x => x.customer === customer);
 	frappe.prompt(
 		{ fieldtype: 'Small Text', fieldname: 'reason', label: 'Why is the application declined?', reqd: 1,
 		  description: 'The account stays Active on Payment must clear. The documents stay on file and Sales can apply again.' },

@@ -40,6 +40,8 @@ function get_customer_manager_list_state(page) {
 			page_length: CUSTOMER_MANAGER_PAGE_LENGTH,
 			total_count: 0,
 			has_more: false,
+			loading: false,
+			request_id: 0,
 		};
 	}
 
@@ -321,6 +323,8 @@ function render_customer_list(page) {
 		page_length: CUSTOMER_MANAGER_PAGE_LENGTH,
 		total_count: 0,
 		has_more: false,
+		loading: false,
+		request_id: 0,
 	};
 	render_customer_manager_list_loading($(page.body), 'Loading customers...');
 	load_customers(page, 1);
@@ -482,7 +486,7 @@ function bind_customer_manager_events(page) {
 	$(wrapper).on('click', '.cm-row-delete', function (e) {
 		e.stopPropagation();
 		delete_customer_with_checks(page, $(this).attr('data-name'), () => {
-			load_customers(page, get_customer_manager_list_state(page).page);
+			load_customers(page, 1);
 		});
 	});
 
@@ -651,10 +655,8 @@ function bind_customer_manager_events(page) {
 		open_approve_credit_account_dialog(page, page.customer_manager_current_customer);
 	});
 
-	$(wrapper).on('click', '.btn-paging', function () {
-		if ($(this).hasClass('disabled')) return;
-		let p = $(this).attr('data-page');
-		load_customers(page, parseInt(p));
+	$(wrapper).on('click', '.cm-load-more', function () {
+		cm_load_next_customers(page);
 	});
 }
 
@@ -710,7 +712,7 @@ function bulk_delete_customers(page) {
 				indicator: blocked.length ? 'orange' : 'green',
 				message: html || 'Nothing to delete.'
 			});
-			load_customers(page, get_customer_manager_list_state(page).page);
+			load_customers(page, 1);
 		}
 	);
 }
@@ -1560,8 +1562,17 @@ function load_customers(page, page_no) {
 	let search = ($(wrapper).find('[data-filter="search"]').val() || '').trim();
 	let customer_type = ($(wrapper).find('[data-filter="customer_type"]').val() || 'invoice').trim().toLowerCase();
 	let account_status = $(wrapper).find('[data-filter="account_status"]').val() || '';
-	let columns = get_customer_manager_list_columns();
-	render_customer_manager_list_loading($(wrapper), 'Loading customers...');
+	let append = page_no > 1;
+	if (append && (state.loading || !state.has_more)) return;
+	// Page 1 is a fresh query (filters changed, delete, etc.): drop any in-flight response.
+	let request_id = ++state.request_id;
+	state.loading = true;
+	if (append) {
+		render_customer_manager_pagination(page);
+	} else {
+		state.has_more = false;
+		render_customer_manager_list_loading($(wrapper), 'Loading customers...');
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_customer_manager_customers',
@@ -1572,7 +1583,14 @@ function load_customers(page, page_no) {
 			page: page_no,
 			page_length: state.page_length
 		},
+		error: function () {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			render_customer_manager_pagination(page);
+		},
 		callback: function (r) {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
 			let message = r.message || {};
 			let data = message.rows || [];
 			state.page = message.page || page_no || 1;
@@ -1580,7 +1598,7 @@ function load_customers(page, page_no) {
 			state.total_count = message.total_count || 0;
 			state.has_more = !!message.has_more;
 
-			if (data.length === 0) {
+			if (data.length === 0 && !append) {
 				tbody.html(`<tr><td colspan="${cm_list_colspan()}" style="padding:24px; text-align:center; color:var(--text-muted);">No customers found.</td></tr>`);
 				render_customer_manager_pagination(page);
 				return;
@@ -1611,33 +1629,71 @@ function load_customers(page, page_no) {
 				`;
 			});
 
-			tbody.html(html);
+			if (append) {
+				tbody.append(html);
+				// New rows arrive unticked, so "select all" no longer covers everything shown.
+				$(wrapper).find('.cm-select-all').prop('checked', false);
+			} else {
+				tbody.html(html);
+				$(wrapper).find('.cm-select-all').prop('checked', false);
+			}
 			render_customer_manager_pagination(page);
+			// A tall screen may show the sentinel straight away; keep filling until it scrolls out of view.
+			cm_check_lazy_load(page);
 		}
 	});
 }
 
+// True lazy loading: the next 30 customers are fetched when the end of the list scrolls into view.
+function setup_customer_manager_lazy_load(page) {
+	if (page.customer_manager_observer) page.customer_manager_observer.disconnect();
+	page.customer_manager_observer = null;
+	if (!('IntersectionObserver' in window)) return;
+	let sentinel = $(page.body).find('.cm-list-sentinel')[0];
+	if (!sentinel) return;
+	page.customer_manager_observer = new IntersectionObserver(entries => {
+		if (entries.some(e => e.isIntersecting)) cm_load_next_customers(page);
+	}, { rootMargin: '300px 0px' });
+	page.customer_manager_observer.observe(sentinel);
+}
+
+function cm_load_next_customers(page) {
+	let state = get_customer_manager_list_state(page);
+	if (state.loading || !state.has_more) return;
+	load_customers(page, state.page + 1);
+}
+
+// The observer only fires on a change, so after each batch re-test whether the sentinel is still on screen.
+function cm_check_lazy_load(page) {
+	let state = get_customer_manager_list_state(page);
+	if (!state.has_more || state.loading) return;
+	let sentinel = $(page.body).find('.cm-list-sentinel')[0];
+	if (!sentinel) return;
+	let top = sentinel.getBoundingClientRect().top;
+	if (top < (window.innerHeight || document.documentElement.clientHeight) + 300) {
+		setTimeout(() => cm_load_next_customers(page), 0);
+	}
+}
+
 function render_customer_manager_pagination(page) {
 	let state = get_customer_manager_list_state(page);
-	let start = state.total_count ? ((state.page - 1) * state.page_length) + 1 : 0;
-	let end = Math.min(state.page * state.page_length, state.total_count || 0);
+	let shown = $(page.body).find('.cm-list-body tr[data-name]').length;
+	let status = state.loading && shown
+		? 'Loading more customers...'
+		: `Showing ${shown} of ${state.total_count || 0} customers`;
+	let more_btn = state.has_more && !state.loading
+		? `<button class="btn btn-default btn-sm cm-load-more">Load more</button>`
+		: '';
 
 	$(page.body).find('.cm-list-pagination').html(`
 		<div class="cm-list-pagination-bar">
-			<div class="cm-list-pagination-meta">
-				Showing ${start}-${end} of ${state.total_count || 0} customers
-			</div>
-			<div class="cm-list-pagination-actions">
-				<button class="btn btn-default btn-sm btn-paging ${state.page <= 1 ? 'disabled' : ''}" data-page="${state.page - 1}">
-					Previous
-				</button>
-				<span class="cm-list-pagination-page">Page ${state.page}</span>
-				<button class="btn btn-default btn-sm btn-paging ${!state.has_more ? 'disabled' : ''}" data-page="${state.page + 1}">
-					Next
-				</button>
-			</div>
+			<div class="cm-list-pagination-meta">${status}</div>
+			<div class="cm-list-pagination-actions">${more_btn}</div>
 		</div>
+		<div class="cm-list-sentinel" style="height:1px;"></div>
 	`);
+	// The sentinel is re-created each render, so the observer must watch the new node.
+	setup_customer_manager_lazy_load(page);
 }
 
 // ── Account controls (credit_control.py) ─────────────────────────────────────────────────────

@@ -235,8 +235,10 @@ function sl_bind_events(page, $body) {
 		if (SL_STATE.view === 'detail' && text !== SL_STATE.item) {
 			SL_STATE.item = '';
 			sl_load_category_view(page);
-		} else if (SL_STATE.view === 'category' && page._sl_category_data) {
-			sl_render_category_table(page, page._sl_category_data);
+		} else if (SL_STATE.view === 'category') {
+			// The search runs on the server so it also finds balances that are not loaded yet.
+			clearTimeout(page._sl_search_timer);
+			page._sl_search_timer = setTimeout(() => sl_load_category_view(page), 300);
 		}
 	});
 
@@ -312,35 +314,70 @@ function sl_bind_events(page, $body) {
 /* ══════════════════════════════════════════════════════════════ */
 /* ── CATEGORY VIEW (stock balances table)                    ── */
 /* ══════════════════════════════════════════════════════════════ */
-function sl_load_category_view(page) {
+// Lazy loading: 30 balances at a time (the glass sheet balances are the slow part, and are only
+// worked out for the rows on screen); the next 30 are appended as the end of the table scrolls
+// into view. A change of category, warehouse or search starts again from page 1.
+function sl_category_state(page) {
+	if (!page._sl_cat) page._sl_cat = { page: 1, has_next: false, loading: false, total_count: 0, shown: 0, request_id: 0 };
+	return page._sl_cat;
+}
+
+function sl_load_category_view(page, page_no) {
+	page_no = page_no || 1;
+	let append = page_no > 1;
+	let state = sl_category_state(page);
+	if (append && (state.loading || !state.has_next)) return;
 	SL_STATE.view = 'category';
 	let $body = $(page.body);
+	state.request_id += 1;
+	let request_id = state.request_id;
+	state.loading = true;
+	state.page = page_no;
 
-	sl_set_export(page, false);
+	if (append) {
+		sl_ledger_refresh_footer(page, sl_load_category_view, 'balances', state);
+	} else {
+		state.has_next = false;
+		state.shown = 0;
+		sl_set_export(page, false);
 
-	// Hide date filters & summary
-	$body.find('.sl-date-filters').removeClass('visible');
-	$body.find('.sl-summary').removeClass('visible');
+		// Hide date filters & summary
+		$body.find('.sl-date-filters').removeClass('visible');
+		$body.find('.sl-summary').removeClass('visible');
 
-	// Show loading
-	$body.find('.sl-table-container').html(`
-		<table class="sl-table"><tbody>
-			<tr><td class="sl-muted" style="text-align:center;padding:32px;">Loading stock balances...</td></tr>
-		</tbody></table>
-	`);
+		// Show loading
+		$body.find('.sl-table-container').html(`
+			<table class="sl-table"><tbody>
+				<tr><td class="sl-muted" style="text-align:center;padding:32px;">Loading stock balances...</td></tr>
+			</tbody></table>
+		`);
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_category_stock_balance',
 		args: {
 			item_group: SL_STATE.category || undefined,
-			warehouse: SL_STATE.warehouse || undefined
+			warehouse: SL_STATE.warehouse || undefined,
+			search: SL_STATE.search || undefined,
+			page: page_no,
+			page_length: SL_LEDGER_PAGE_LENGTH
+		},
+		error: function() {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			sl_ledger_refresh_footer(page, sl_load_category_view, 'balances', state);
 		},
 		callback: function(r) {
-			// Ignore an answer that arrives after an item was picked meanwhile.
-			if (SL_STATE.view !== 'category') return;
-			let data = r.message || [];
-			page._sl_category_data = data;
-			sl_render_category_table(page, data);
+			// Ignore an answer that arrives after an item was picked, or a newer search started.
+			if (SL_STATE.view !== 'category' || request_id !== state.request_id) return;
+			state.loading = false;
+			let result = r.message || {};
+			let rows = result.rows || [];
+			state.page = result.page || page_no;
+			state.has_next = !!result.has_next;
+			state.total_count = result.total_count || 0;
+			state.shown = (append ? state.shown : 0) + rows.length;
+			sl_render_category_table(page, rows, append);
 		}
 	});
 }
@@ -360,15 +397,40 @@ function sl_on_item_picked(page) {
 	}
 }
 
-function sl_render_category_table(page, data) {
-	let $container = $(page.body).find('.sl-table-container');
+function sl_category_row_html(row) {
+	// display_qty / display_uom name the balance the way a quotation does; ordinary glass is
+	// counted in sheets, with its sizes and square feet underneath.
+	let qty = flt(row.display_qty);
+	let qty_class = qty > 0 ? 'sl-qty-positive' : (qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
+	let detail = '';
+	if (row.in_sheets) {
+		let sizes = Object.entries(row.sheet_balance || {}).map(([size, pcs]) => `${size}: ${pcs}`);
+		sizes.push(`${format_number(row.actual_qty, null, 2)} sft`);
+		detail = `<div class="sl-muted" style="font-size:11px;">${frappe.utils.escape_html(sizes.join(' · '))}</div>`;
+	}
 
-	// Filter by whatever is typed in the Item box (code or name).
-	let needle = (SL_STATE.search || '').toLowerCase();
-	if (needle) {
-		data = data.filter(row =>
-			(row.item_code || '').toLowerCase().includes(needle) || (row.item_name || '').toLowerCase().includes(needle)
-		);
+	return `
+		<tr class="sl-clickable" data-item="${frappe.utils.escape_html(row.item_code)}" data-group="${frappe.utils.escape_html(row.item_group)}" data-warehouse="${frappe.utils.escape_html(row.warehouse)}">
+			<td><strong>${frappe.utils.escape_html(row.item_code)}</strong></td>
+			<td>${frappe.utils.escape_html(row.item_name || '')}</td>
+			<td>${frappe.utils.escape_html(row.item_group || '')}</td>
+			<td>${frappe.utils.escape_html(row.warehouse || '')}</td>
+			<td style="text-align:right;">
+				<div class="${qty_class}">${format_number(qty, null, row.in_sheets && Number.isInteger(qty) ? 0 : 2)} ${frappe.utils.escape_html(row.display_uom || '')}</div>
+				${detail}
+			</td>
+		</tr>
+	`;
+}
+
+function sl_render_category_table(page, data, append) {
+	let $container = $(page.body).find('.sl-table-container');
+	let state = sl_category_state(page);
+
+	if (append) {
+		$container.find('tbody').append(data.map(sl_category_row_html).join(''));
+		sl_ledger_refresh_footer(page, sl_load_category_view, 'balances', state);
+		return;
 	}
 
 	sl_set_export(page, data.length > 0);
@@ -382,32 +444,7 @@ function sl_render_category_table(page, data) {
 		return;
 	}
 
-	let rows_html = data.map(row => {
-		// display_qty / display_uom name the balance the way a quotation does; ordinary glass is
-		// counted in sheets, with its sizes and square feet underneath.
-		let qty = flt(row.display_qty);
-		let qty_class = qty > 0 ? 'sl-qty-positive' : (qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
-		let detail = '';
-		if (row.in_sheets) {
-			let sizes = Object.entries(row.sheet_balance || {}).map(([size, pcs]) => `${size}: ${pcs}`);
-			sizes.push(`${format_number(row.actual_qty, null, 2)} sft`);
-			detail = `<div class="sl-muted" style="font-size:11px;">${frappe.utils.escape_html(sizes.join(' · '))}</div>`;
-		}
-
-		return `
-			<tr class="sl-clickable" data-item="${frappe.utils.escape_html(row.item_code)}" data-group="${frappe.utils.escape_html(row.item_group)}" data-warehouse="${frappe.utils.escape_html(row.warehouse)}">
-				<td><strong>${frappe.utils.escape_html(row.item_code)}</strong></td>
-				<td>${frappe.utils.escape_html(row.item_name || '')}</td>
-				<td>${frappe.utils.escape_html(row.item_group || '')}</td>
-				<td>${frappe.utils.escape_html(row.warehouse || '')}</td>
-				<td style="text-align:right;">
-					<div class="${qty_class}">${format_number(qty, null, row.in_sheets && Number.isInteger(qty) ? 0 : 2)} ${frappe.utils.escape_html(row.display_uom || '')}</div>
-					${detail}
-				</td>
-			</tr>
-		`;
-	}).join('');
-
+	let rows_html = data.map(sl_category_row_html).join('');
 	$container.html(`
 		<table class="sl-table">
 			<thead>
@@ -422,6 +459,8 @@ function sl_render_category_table(page, data) {
 			<tbody>${rows_html}</tbody>
 		</table>
 	`);
+	$(page.body).find('.sl-table-scroll').scrollTop(0);
+	sl_ledger_refresh_footer(page, sl_load_category_view, 'balances', state);
 }
 
 /* ══════════════════════════════════════════════════════════════ */
@@ -469,45 +508,150 @@ function _load_detail_data(page, is_glass) {
 	}
 }
 
+/* ── Lazy-loaded ledger pages ────────────────────────────── */
+// The ledger loads 30 rows (newest first) and appends the next 30 as the end of the table scrolls
+// into view. The balance columns come from the server, so each page is self-contained; a change of
+// item, warehouse or dates starts again from page 1.
+const SL_LEDGER_PAGE_LENGTH = 30;
+
+function sl_detail_state(page) {
+	if (!page._sl_detail) page._sl_detail = { page: 1, has_next: false, loading: false, request_id: 0, total_count: 0 };
+	return page._sl_detail;
+}
+
+function sl_ledger_sentinel_html(state, noun) {
+	let shown = state.shown || 0;
+	let status = state.loading && shown
+		? `Loading more ${noun}...`
+		: `Showing ${shown} of ${state.total_count || 0} ${noun}`;
+	return `
+		<div class="sl-more-bar" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:12px;">
+			<span class="sl-muted" style="font-size:13px;">${status}</span>
+			${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm sl-load-more">Load more</button>' : ''}
+		</div>
+		<div class="sl-sentinel" style="height:1px;"></div>`;
+}
+
+// Re-render the "Showing X of Y" bar under the table and watch the new sentinel.
+function sl_ledger_refresh_footer(page, loader, noun, state) {
+	state = state || sl_detail_state(page);
+	let $container = $(page.body).find('.sl-table-container');
+	$container.find('.sl-more-bar, .sl-sentinel').remove();
+	$container.append(sl_ledger_sentinel_html(state, noun));
+	$container.find('.sl-load-more').off('click').on('click', () => loader(page, state.page + 1));
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.sl-sentinel',
+			root: '.sl-table-scroll',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => loader(page, state.page + 1),
+		});
+	}
+}
+
+// Shared start of a page load. Returns null when there is nothing to do, else { state, append, request_id }.
+function sl_ledger_begin(page, page_no, loader, noun) {
+	let state = sl_detail_state(page);
+	let append = page_no > 1;
+	if (append && (state.loading || !state.has_next)) return null;
+	state.request_id += 1;
+	state.loading = true;
+	state.page = page_no;
+	if (append) {
+		sl_ledger_refresh_footer(page, loader, noun);
+	} else {
+		state.has_next = false;
+		state.shown = 0;
+	}
+	return { state: state, append: append, request_id: state.request_id };
+}
+
 /* ── Standard ledger ─────────────────────────────────────── */
-function _load_standard_detail(page) {
+function _load_standard_detail(page, page_no) {
+	page_no = page_no || 1;
+	let ctx = sl_ledger_begin(page, page_no, _load_standard_detail, 'transactions');
+	if (!ctx) return;
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_standard_stock_ledger',
 		args: {
 			item_code: SL_STATE.item,
 			warehouse: SL_STATE.warehouse || undefined,
 			from_date: SL_STATE.from_date || undefined,
-			to_date: SL_STATE.to_date || undefined
+			to_date: SL_STATE.to_date || undefined,
+			page: page_no,
+			page_length: SL_LEDGER_PAGE_LENGTH
+		},
+		error: function() {
+			if (ctx.request_id !== ctx.state.request_id) return;
+			ctx.state.loading = false;
+			sl_ledger_refresh_footer(page, _load_standard_detail, 'transactions');
 		},
 		callback: function(r) {
-			let entries = r.message || [];
-			sl_render_standard_detail(page, entries);
+			if (ctx.request_id !== ctx.state.request_id) return;
+			ctx.state.loading = false;
+			let result = r.message || {};
+			let rows = result.rows || [];
+			ctx.state.page = result.page || page_no;
+			ctx.state.has_next = !!result.has_next;
+			ctx.state.total_count = result.total_count || 0;
+			ctx.state.shown = (ctx.append ? ctx.state.shown : 0) + rows.length;
+			sl_render_standard_detail(page, result, ctx.append);
 		}
 	});
 }
 
-function sl_render_standard_detail(page, entries) {
+function sl_standard_row_html(row) {
+	let date_str = row.posting_date ? frappe.datetime.str_to_user(row.posting_date) : '';
+	// The 30 Sep count, folded server-side into one opening row (api.STOCK_START_DATE).
+	let voucher_link = row.is_opening
+		? '<span style="font-weight:600;">Counted 30-09-2026</span>'
+		: `<a href="/app/${encodeURIComponent(row.voucher_type.toLowerCase().replace(/ /g, '-'))}/${encodeURIComponent(row.voucher_no)}">${frappe.utils.escape_html(row.voucher_no)}</a>`;
+	let qty_class = row.actual_qty > 0 ? 'sl-qty-positive' : (row.actual_qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
+	let qty_prefix = row.actual_qty > 0 ? '+' : '';
+
+	return `
+		<tr>
+			<td>
+				<div>${frappe.utils.escape_html(date_str)}</div>
+				${sl_invoice_links(row)}
+			</td>
+			<td>
+				<div style="font-size:11px;color:var(--text-muted);">${frappe.utils.escape_html(row.voucher_type)}</div>
+				<div>${voucher_link}</div>
+			</td>
+			<td style="text-align:right;" class="${qty_class}">${qty_prefix}${format_number(row.actual_qty, null, 2)}</td>
+			<td style="text-align:right;font-weight:600;">${format_number(row.qty_after_transaction, null, 2)}</td>
+		</tr>
+	`;
+}
+
+function sl_render_standard_detail(page, result, append) {
 	let $body = $(page.body);
 	let $container = $body.find('.sl-table-container');
 	let $summary = $body.find('.sl-summary');
+	let rows = result.rows || [];
+	let state = sl_detail_state(page);
 
-	sl_set_export(page, entries.length > 0);
+	if (append) {
+		$container.find('tbody').append(rows.map(sl_standard_row_html).join(''));
+		sl_ledger_refresh_footer(page, _load_standard_detail, 'transactions');
+		return;
+	}
 
-	// Summary: last balance
-	let last_balance = entries.length ? entries[entries.length - 1].qty_after_transaction : 0;
-	let uom = entries.length ? (entries[0].stock_uom || '') : '';
+	sl_set_export(page, state.total_count > 0);
+
 	$summary.html(`
 		<div class="sl-summary-card">
 			<div class="sl-summary-label">Current Balance</div>
-			<div class="sl-summary-value">${format_number(last_balance, null, 2)} ${frappe.utils.escape_html(uom)}</div>
+			<div class="sl-summary-value">${format_number(result.current_balance || 0, null, 2)} ${frappe.utils.escape_html(result.uom || '')}</div>
 		</div>
 		<div class="sl-summary-card">
 			<div class="sl-summary-label">Transactions</div>
-			<div class="sl-summary-value">${entries.length}</div>
+			<div class="sl-summary-value">${state.total_count}</div>
 		</div>
 	`).addClass('visible');
 
-	if (!entries.length) {
+	if (!rows.length) {
 		$container.html(`
 			<table class="sl-table"><tbody>
 				<tr><td colspan="5" class="sl-muted" style="text-align:center;padding:48px;">No ledger entries found for <strong>${frappe.utils.escape_html(SL_STATE.item)}</strong>.</td></tr>
@@ -515,33 +659,6 @@ function sl_render_standard_detail(page, entries) {
 		`);
 		return;
 	}
-
-	let rows_html = [...entries].reverse().map(row => {
-		let date_str = row.posting_date ? frappe.datetime.str_to_user(row.posting_date) : '';
-		// The 30 Sep count, folded server-side into one opening row (api.STOCK_START_DATE).
-		let voucher_link = row.is_opening
-			? '<span style="font-weight:600;">Counted 30-09-2026</span>'
-			: `<a href="/app/${encodeURIComponent(row.voucher_type.toLowerCase().replace(/ /g, '-'))}/${encodeURIComponent(row.voucher_no)}">${frappe.utils.escape_html(row.voucher_no)}</a>`;
-		let qty_class = row.actual_qty > 0 ? 'sl-qty-positive' : (row.actual_qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
-		let qty_prefix = row.actual_qty > 0 ? '+' : '';
-
-		let invoice_html = sl_invoice_links(row);
-
-		return `
-			<tr>
-				<td>
-					<div>${frappe.utils.escape_html(date_str)}</div>
-					${invoice_html}
-				</td>
-				<td>
-					<div style="font-size:11px;color:var(--text-muted);">${frappe.utils.escape_html(row.voucher_type)}</div>
-					<div>${voucher_link}</div>
-				</td>
-				<td style="text-align:right;" class="${qty_class}">${qty_prefix}${format_number(row.actual_qty, null, 2)}</td>
-				<td style="text-align:right;font-weight:600;">${format_number(row.qty_after_transaction, null, 2)}</td>
-			</tr>
-		`;
-	}).join('');
 
 	$container.html(`
 		<table class="sl-table">
@@ -553,13 +670,16 @@ function sl_render_standard_detail(page, entries) {
 					<th style="text-align:right;">Balance</th>
 				</tr>
 			</thead>
-			<tbody>${rows_html}</tbody>
+			<tbody>${rows.map(sl_standard_row_html).join('')}</tbody>
 		</table>
 	`);
+	$body.find('.sl-table-scroll').scrollTop(0);
+	sl_ledger_refresh_footer(page, _load_standard_detail, 'transactions');
 }
 
 /* ── Glass ledger (with sheet tracking) ──────────────────── */
-function _load_glass_detail(page) {
+function _load_glass_detail(page, page_no) {
+	page_no = page_no || 1;
 	let warehouse = SL_STATE.warehouse;
 	if (!warehouse) {
 		// For glass, warehouse is required
@@ -567,28 +687,90 @@ function _load_glass_detail(page) {
 		return;
 	}
 
+	let ctx = sl_ledger_begin(page, page_no, _load_glass_detail, 'transactions');
+	if (!ctx) return;
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_glass_stock_ledger',
 		args: {
 			item_code: SL_STATE.item,
 			warehouse: warehouse,
 			from_date: SL_STATE.from_date || undefined,
-			to_date: SL_STATE.to_date || undefined
+			to_date: SL_STATE.to_date || undefined,
+			page: page_no,
+			page_length: SL_LEDGER_PAGE_LENGTH
+		},
+		error: function() {
+			if (ctx.request_id !== ctx.state.request_id) return;
+			ctx.state.loading = false;
+			sl_ledger_refresh_footer(page, _load_glass_detail, 'transactions');
 		},
 		callback: function(r) {
-			let result = r.message || { ledger: [], final_sheet_balance: {}, final_sft_balance: 0 };
-			sl_render_glass_detail(page, result);
+			if (ctx.request_id !== ctx.state.request_id) return;
+			ctx.state.loading = false;
+			let result = r.message || {};
+			let rows = result.rows || [];
+			ctx.state.page = result.page || page_no;
+			ctx.state.has_next = !!result.has_next;
+			ctx.state.total_count = result.total_count || 0;
+			ctx.state.shown = (ctx.append ? ctx.state.shown : 0) + rows.length;
+			if (!ctx.append) ctx.state.is_laminated = !!result.is_laminated;
+			sl_render_glass_detail(page, result, ctx.append);
 		}
 	});
 }
 
-function sl_render_glass_detail(page, result) {
+function sl_glass_row_html(row, is_laminated) {
+	let date_str = row.posting_date ? frappe.datetime.str_to_user(row.posting_date) : '';
+	if (row.posting_time && date_str) {
+		date_str += ' ' + row.posting_time;
+	}
+	// The 30 Sep count, folded server-side into one opening row (api.STOCK_START_DATE).
+	let voucher_link = row.is_opening
+		? '<span style="font-weight:600;">Counted 30-09-2026</span>'
+		: `<a href="/app/${encodeURIComponent(row.voucher_type.toLowerCase().replace(/ /g, '-'))}/${encodeURIComponent(row.voucher_no)}">${frappe.utils.escape_html(row.voucher_no)}</a>`;
+	let qty_class = row.actual_qty > 0 ? 'sl-qty-positive' : (row.actual_qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
+	let qty_prefix = row.actual_qty > 0 ? '+' : '';
+
+	let row_html = `
+		<tr>
+			<td>
+				<div>${frappe.utils.escape_html(date_str)}</div>
+				${sl_invoice_links(row)}
+			</td>
+			<td>
+				<div style="font-size:11px;color:var(--text-muted);">${frappe.utils.escape_html(row.voucher_type)}</div>
+				<div>${voucher_link}</div>
+			</td>
+			<td style="text-align:right;" class="${qty_class}">${qty_prefix}${format_number(row.actual_qty, null, 2)}</td>
+			<td style="text-align:right;">${row.invoice_sft ? format_number(row.invoice_sft, null, 2) : '-'}</td>
+			<td style="text-align:right;font-weight:600;">${format_number(row.qty_after_transaction, null, 2)}</td>
+	`;
+
+	if (!is_laminated) {
+		row_html += `
+			<td>${sl_format_sheet_badges(row.sheets_in, 'in')}</td>
+			<td>${sl_format_sheet_badges(row.sheets_out, 'out')}</td>
+			<td>${sl_format_sheet_badges(row.sheet_balance, '')}</td>
+		`;
+	}
+	return row_html + `</tr>`;
+}
+
+function sl_render_glass_detail(page, result, append) {
 	let $body = $(page.body);
 	let $container = $body.find('.sl-table-container');
 	let $summary = $body.find('.sl-summary');
-	let ledger = result.ledger || [];
+	let rows = result.rows || [];
+	let state = sl_detail_state(page);
+	let is_laminated = !!state.is_laminated;
 
-	sl_set_export(page, ledger.length > 0);
+	if (append) {
+		$container.find('tbody').append(rows.map(row => sl_glass_row_html(row, is_laminated)).join(''));
+		sl_ledger_refresh_footer(page, _load_glass_detail, 'transactions');
+		return;
+	}
+
+	sl_set_export(page, state.total_count > 0);
 
 	// Summary cards
 	let summary_html = `
@@ -602,7 +784,7 @@ function sl_render_glass_detail(page, result) {
 		</div>
 	`;
 
-	if (!result.is_laminated) {
+	if (!is_laminated) {
 		let sheet_bal = result.final_sheet_balance || {};
 		if (Object.keys(sheet_bal).length > 0) {
 			for (let [size, pcs] of Object.entries(sheet_bal)) {
@@ -625,7 +807,7 @@ function sl_render_glass_detail(page, result) {
 
 	$summary.html(summary_html).addClass('visible');
 
-	if (!ledger.length) {
+	if (!rows.length) {
 		$container.html(`
 			<table class="sl-table"><tbody>
 				<tr><td colspan="8" class="sl-muted" style="text-align:center;padding:48px;">No ledger entries found for <strong>${frappe.utils.escape_html(SL_STATE.item)}</strong>.</td></tr>
@@ -633,46 +815,6 @@ function sl_render_glass_detail(page, result) {
 		`);
 		return;
 	}
-
-	let rows_html = [...ledger].reverse().map(row => {
-		let date_str = row.posting_date ? frappe.datetime.str_to_user(row.posting_date) : '';
-		if (row.posting_time && date_str) {
-			date_str += ' ' + row.posting_time;
-		}
-		// The 30 Sep count, folded server-side into one opening row (api.STOCK_START_DATE).
-		let voucher_link = row.is_opening
-			? '<span style="font-weight:600;">Counted 30-09-2026</span>'
-			: `<a href="/app/${encodeURIComponent(row.voucher_type.toLowerCase().replace(/ /g, '-'))}/${encodeURIComponent(row.voucher_no)}">${frappe.utils.escape_html(row.voucher_no)}</a>`;
-		let qty_class = row.actual_qty > 0 ? 'sl-qty-positive' : (row.actual_qty < 0 ? 'sl-qty-negative' : 'sl-qty-zero');
-		let qty_prefix = row.actual_qty > 0 ? '+' : '';
-
-		let invoice_html = sl_invoice_links(row);
-
-		let row_html = `
-			<tr>
-				<td>
-					<div>${frappe.utils.escape_html(date_str)}</div>
-					${invoice_html}
-				</td>
-				<td>
-					<div style="font-size:11px;color:var(--text-muted);">${frappe.utils.escape_html(row.voucher_type)}</div>
-					<div>${voucher_link}</div>
-				</td>
-				<td style="text-align:right;" class="${qty_class}">${qty_prefix}${format_number(row.actual_qty, null, 2)}</td>
-				<td style="text-align:right;">${row.invoice_sft ? format_number(row.invoice_sft, null, 2) : '-'}</td>
-				<td style="text-align:right;font-weight:600;">${format_number(row.qty_after_transaction, null, 2)}</td>
-		`;
-		
-		if (!result.is_laminated) {
-			row_html += `
-				<td>${sl_format_sheet_badges(row.sheets_in, 'in')}</td>
-				<td>${sl_format_sheet_badges(row.sheets_out, 'out')}</td>
-				<td>${sl_format_sheet_badges(row.sheet_balance, '')}</td>
-			`;
-		}
-		row_html += `</tr>`;
-		return row_html;
-	}).join('');
 
 	let headers_html = `
 		<tr>
@@ -682,8 +824,8 @@ function sl_render_glass_detail(page, result) {
 			<th style="text-align:right;">Invoice SFT</th>
 			<th style="text-align:right;">Balance (SFT)</th>
 	`;
-	
-	if (!result.is_laminated) {
+
+	if (!is_laminated) {
 		headers_html += `
 			<th>Sheets In</th>
 			<th>Sheets Out</th>
@@ -697,9 +839,11 @@ function sl_render_glass_detail(page, result) {
 			<thead>
 				${headers_html}
 			</thead>
-			<tbody>${rows_html}</tbody>
+			<tbody>${rows.map(row => sl_glass_row_html(row, is_laminated)).join('')}</tbody>
 		</table>
 	`);
+	$body.find('.sl-table-scroll').scrollTop(0);
+	sl_ledger_refresh_footer(page, _load_glass_detail, 'transactions');
 }
 
 /* ── Helpers ─────────────────────────────────────────────── */

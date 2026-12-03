@@ -111,8 +111,7 @@ frappe.pages['manage-items'].on_page_load = function(wrapper) {
 		single_column: true
 	});
 
-	page.mi_all_items = [];
-	page.mi_current_category = 'Aluminium';
+		page.mi_current_category = 'Aluminium';
 
 	page.set_secondary_action('Back to Dashboard', function() {
 		frappe.set_route('crystal-aluminium-wo');
@@ -221,18 +220,16 @@ function bind_manage_items_events(page) {
 		open_stock_breakdown_modal(item_code, item_name, rows);
 	});
 
+	// Search runs on the server (name, code or product code) so it covers items not loaded yet.
 	$(page.body).on('input', '.mi-search-input', function() {
-		let query = ($(this).val() || '').trim().toLowerCase();
-		let items = page.mi_all_items || [];
-		let filtered = !query
-			? items
-			: items.filter(item => {
-				let item_name = (item.item_name || '').toLowerCase();
-				let item_code = (item.item_code || '').toLowerCase();
-				let product_code = (item.custom_product_code || '').toLowerCase();
-				return item_name.includes(query) || item_code.includes(query) || product_code.includes(query);
-			});
-		render_items_table(page, filtered);
+		clearTimeout(page.mi_search_timer);
+		page.mi_search_timer = setTimeout(function() {
+			load_category_tab(page, page.mi_current_category);
+		}, 300);
+	});
+
+	$(page.body).on('click', '.mi-load-more', function() {
+		mi_load_next(page);
 	});
 
 	// Delete item
@@ -456,31 +453,91 @@ function export_standard_items(category) {
 	);
 }
 
-function load_category_tab(page, category) {
-	page.mi_current_category = category;
-	update_table_headers(page, category);
+const MI_PAGE_LENGTH = 30;
+
+function mi_state(page) {
+	if (!page.mi_state) page.mi_state = { page: 1, has_next: false, loading: false, total_count: 0, shown: 0, request_id: 0 };
+	return page.mi_state;
+}
+
+function mi_load_next(page) {
+	let state = mi_state(page);
+	if (state.loading || !state.has_next) return;
+	load_category_tab(page, page.mi_current_category, state.page + 1);
+}
+
+// Lazy loading: the first 30 items load at once and the next 30 are appended as the end of the
+// table scrolls into view. Switching tab, searching, saving or deleting restarts at page 1.
+function load_category_tab(page, category, page_no) {
+	page_no = page_no || 1;
+	let append = page_no > 1;
+	let state = mi_state(page);
+	if (append && (state.loading || !state.has_next)) return;
+	let request_id = ++state.request_id;
+	state.loading = true;
+	state.page = page_no;
 	let $body = $(page.body).find('.mi-table-body');
-	let colspan = 9;
-	$body.html(`<tr><td colspan="${colspan}" style="text-align:center;padding:24px;color:var(--text-muted);">Loading items...</td></tr>`);
-	
+
+	if (append) {
+		mi_render_footer(page);
+	} else {
+		page.mi_current_category = category;
+		state.has_next = false;
+		state.shown = 0;
+		update_table_headers(page, category);
+		page.mi_stock_generation = (page.mi_stock_generation || 0) + 1;
+		page.mi_stock_balances = {};
+		$(page.body).find('.mi-more-bar').empty();
+		let colspan = 9;
+		$body.html(`<tr><td colspan="${colspan}" style="text-align:center;padding:24px;color:var(--text-muted);">Loading items...</td></tr>`);
+	}
+
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_items_with_prices',
-		args: { category: category },
+		args: {
+			category: category,
+			search: ($(page.body).find('.mi-search-input').val() || '').trim(),
+			page: page_no,
+			page_length: MI_PAGE_LENGTH,
+		},
+		error: function() {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			mi_render_footer(page);
+		},
 		callback: function(r) {
-			page.mi_all_items = r.message || [];
-			let query = ($(page.body).find('.mi-search-input').val() || '').trim().toLowerCase();
-			let items = page.mi_all_items;
-			if (query) {
-				items = items.filter(item => {
-					let item_name = (item.item_name || '').toLowerCase();
-					let item_code = (item.item_code || '').toLowerCase();
-					let product_code = (item.custom_product_code || '').toLowerCase();
-					return item_name.includes(query) || item_code.includes(query) || product_code.includes(query);
-				});
-			}
-			render_items_table(page, items);
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			let result = r.message || {};
+			let items = result.rows || [];
+			state.page = result.page || page_no;
+			state.has_next = !!result.has_next;
+			state.total_count = result.total_count || 0;
+			state.shown = (append ? state.shown : 0) + items.length;
+			render_items_table(page, items, append);
+			mi_render_footer(page);
 		}
 	});
+}
+
+function mi_render_footer(page) {
+	let state = mi_state(page);
+	let $bar = $(page.body).find('.mi-more-bar');
+	if (!state.total_count) {
+		$bar.empty();
+		return;
+	}
+	let status = state.loading && state.shown
+		? 'Loading more items...'
+		: `Showing ${state.shown} of ${state.total_count} items`;
+	$bar.html(`<span>${status}</span>${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm mi-load-more">Load more</button>' : ''}`);
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.mi-sentinel',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => mi_load_next(page),
+		});
+	}
 }
 
 function update_table_headers(page, category) {
@@ -489,21 +546,24 @@ function update_table_headers(page, category) {
 	$(page.body).find('.mi-price-lists-head').text(is_aluminium ? 'Rate/Kg' : 'Price Lists');
 }
 
-function render_items_table(page, items) {
-	items = (items || []).slice().sort((a, b) =>
-		(a.item_code || '').localeCompare(b.item_code || '', undefined, { numeric: true, sensitivity: 'base' })
-	);
+// Items arrive already sorted by item code (server side). `append` adds the next page under the
+// rows already shown.
+function render_items_table(page, items, append) {
+	items = items || [];
 	let $body = $(page.body).find('.mi-table-body');
-	$body.empty();
+	if (!append) $body.empty();
+	// Newly loaded rows are unticked, so "select all" no longer covers everything shown.
 	$(page.body).find('.mi-select-all').prop('checked', false);
-	$(page.body).find('.mi-mass-delete-btn').hide();
+	if (!append) $(page.body).find('.mi-mass-delete-btn').hide();
 	let show_code = true;
 	let colspan = show_code ? 9 : 8;
 	let is_aluminium = page.mi_current_category === 'Aluminium';
 	let can_edit = !mi_is_color_only_user();
 
-	if (!items || items.length === 0) {
-		$body.html(`<tr><td colspan="${colspan}" style="text-align:center;padding:24px;color:var(--text-muted);">No items found in this category.</td></tr>`);
+	if (items.length === 0) {
+		if (!append) {
+			$body.html(`<tr><td colspan="${colspan}" style="text-align:center;padding:24px;color:var(--text-muted);">No items found in this category.</td></tr>`);
+		}
 		return;
 	}
 
@@ -556,19 +616,22 @@ function load_stock_balances(page, items) {
 	let item_codes = items.map(item => item.item_code).filter(Boolean);
 	if (!item_codes.length) return;
 
-	// Guards against a slower earlier request landing after a tab switch or search.
-	let token = (page.mi_stock_token || 0) + 1;
-	page.mi_stock_token = token;
+	// Guards against a slower earlier request landing after a tab switch or search. The generation
+	// changes only when the list restarts, so several pages can be fetching at once.
+	let generation = page.mi_stock_generation || 0;
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_items_stock_balances',
 		args: { item_codes: item_codes },
 		callback: function(r) {
-			if (page.mi_stock_token !== token) return;
+			if ((page.mi_stock_generation || 0) !== generation) return;
 			let balances = r.message || {};
-			page.mi_stock_balances = balances;
+			page.mi_stock_balances = Object.assign(page.mi_stock_balances || {}, balances);
 			$(page.body).find('.mi-stock-cell').each(function() {
-				$(this).html(get_stock_cell_html(balances[$(this).data('item-code')]));
+				let code = $(this).data('item-code');
+				if (item_codes.indexOf(code) !== -1) {
+					$(this).html(get_stock_cell_html(balances[code]));
+				}
 			});
 		}
 	});
@@ -1591,6 +1654,8 @@ function get_manage_items_html() {
 					<!-- Loaded via JS -->
 				</tbody>
 			</table>
+			<div class="mi-more-bar" style="padding:10px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:13px;color:var(--text-muted);"></div>
+			<div class="mi-sentinel" style="height:1px;"></div>
 		</div>
 	</div>
 	`;

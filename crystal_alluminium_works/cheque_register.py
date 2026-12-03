@@ -196,9 +196,15 @@ def _assert_accounts():
     _assert_accounts()
 
 
+CHEQUE_PAGE_LENGTH = 30
+
+
 @frappe.whitelist()
-def get_cheques(status="Uncleared", search=None, limit=200):
+def get_cheques(status="Uncleared", search=None, page=1, page_length=CHEQUE_PAGE_LENGTH):
+    """One page of cheques (30 by default) plus the count and amount of the whole filtered set."""
     _assert_accounts()
+    page = max(cint(page) or 1, 1)
+    page_length = min(max(cint(page_length) or CHEQUE_PAGE_LENGTH, 1), 100)
     filters = {}
     if status == "Uncleared":
         filters["status"] = ["in", UNCLEARED_STATUSES]
@@ -215,13 +221,28 @@ def get_cheques(status="Uncleared", search=None, limit=200):
         fields=["name", "customer", "customer_name", "payments", "cheque_no", "drawer_bank", "cheque_date",
                 "received_on", "is_post_dated", "amount", "status", "bank_account", "banked_on", "cleared_on",
                 "clearing_entry", "bounced_on", "bounce_reason"],
-        order_by="cheque_date asc, creation asc",
-        limit_page_length=cint(limit) or 200,
+        order_by="cheque_date asc, creation asc, name asc",
+        start=(page - 1) * page_length,
+        page_length=page_length,
     )
+    totals = frappe.get_all(
+        "CAW Cheque",
+        filters=filters,
+        or_filters=or_filters,
+        fields=["count(name) as total_count", "sum(amount) as total_amount"],
+    )[0]
     today = getdate(nowdate())
     for row in rows:
         row.due = row.status in UNCLEARED_STATUSES and getdate(row.cheque_date) <= today
-    return rows
+    total_count = cint(totals.total_count)
+    return {
+        "rows": rows,
+        "page": page,
+        "page_length": page_length,
+        "total_count": total_count,
+        "total_amount": flt(totals.total_amount),
+        "has_more": page * page_length < total_count,
+    }
 
 
 @frappe.whitelist(methods=["POST"])

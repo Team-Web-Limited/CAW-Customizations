@@ -131,6 +131,7 @@ function render_mpesa_transactions_page(page) {
 					</thead>
 					<tbody class="mpx-table-body"></tbody>
 				</table>
+				<div class="mpx-sentinel" style="height:1px;"></div>
 			</div>
 			<div class="mpx-pagination"></div>
 		</div>
@@ -241,18 +242,9 @@ function bind_mpesa_transactions_events(page, $body) {
 		name ? frappe.set_route(route, name) : frappe.set_route(route);
 	});
 
-	$body.on('click.mpesaTransactions', '.mpx-pagination-prev', function() {
+	$body.on('click.mpesaTransactions', '.mpx-pagination-more', function() {
 		let state = get_mpesa_transactions_state(page);
-		if (state.page > 1) {
-			load_mpesa_transactions(page, state.page - 1);
-		}
-	});
-
-	$body.on('click.mpesaTransactions', '.mpx-pagination-next', function() {
-		let state = get_mpesa_transactions_state(page);
-		if (state.has_next) {
-			load_mpesa_transactions(page, state.page + 1);
-		}
+		load_mpesa_transactions(page, state.page + 1);
 	});
 }
 
@@ -267,13 +259,25 @@ function load_mpesa_transactions(page, page_number) {
 		return;
 	}
 
-	state.page = page_number || 1;
+	let page_no = page_number || 1;
+	let append = page_no > 1;
+	// Page 1 is a fresh query (filters changed); later pages are appended as the list is scrolled.
+	if (append && (state.loading || !state.has_next)) {
+		return;
+	}
+	state.page = page_no;
 	state.request_serial += 1;
+	state.loading = true;
 	let request_serial = state.request_serial;
 
-	$body.find('.mpx-table-body').html(`
-		<tr><td colspan="7" class="mpx-muted" style="text-align:center;padding:32px;">Loading M-Pesa payments...</td></tr>
-	`);
+	if (append) {
+		render_mpesa_transactions_pagination(page);
+	} else {
+		state.has_next = false;
+		$body.find('.mpx-table-body').html(`
+			<tr><td colspan="7" class="mpx-muted" style="text-align:center;padding:32px;">Loading M-Pesa payments...</td></tr>
+		`);
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.mpesa_link.get_mpesa_transactions_page',
@@ -285,10 +289,18 @@ function load_mpesa_transactions(page, page_number) {
 			page: state.page,
 			page_length: state.page_length
 		},
+		error: function() {
+			if (request_serial !== state.request_serial) {
+				return;
+			}
+			state.loading = false;
+			render_mpesa_transactions_pagination(page);
+		},
 		callback: function(response) {
 			if (request_serial !== state.request_serial) {
 				return;
 			}
+			state.loading = false;
 
 			let result = response.message || {};
 			state.page = result.page || 1;
@@ -296,28 +308,44 @@ function load_mpesa_transactions(page, page_number) {
 			state.total_count = result.total_count || 0;
 			state.has_next = !!result.has_next;
 
-			$body.find('.mpx-table-body').html(render_mpesa_transaction_rows(result.rows || []));
+			if (append) {
+				if ((result.rows || []).length) {
+					$body.find('.mpx-table-body').append(render_mpesa_transaction_rows(result.rows));
+				}
+			} else {
+				$body.find('.mpx-table-body').html(render_mpesa_transaction_rows(result.rows || []));
+				$body.find('.mpx-table-scroll').scrollTop(0);
+			}
 			render_mpesa_transaction_totals(page, result.totals);
 			render_mpesa_transactions_pagination(page);
-			$body.find('.mpx-table-scroll').scrollTop(0);
 		}
 	});
 }
 
 function render_mpesa_transactions_pagination(page) {
 	let state = get_mpesa_transactions_state(page);
-	let start = state.total_count ? ((state.page - 1) * state.page_length) + 1 : 0;
-	let end = Math.min(state.page * state.page_length, state.total_count);
-	let total_pages = Math.max(Math.ceil(state.total_count / state.page_length), 1);
+	let shown = $(page.body).find('.mpx-table-body tr').length;
+	// An empty result renders one placeholder row; only count real payments.
+	if (!state.total_count) shown = 0;
+	let status = state.loading && shown
+		? 'Loading more M-Pesa payments...'
+		: `Showing ${shown} of ${state.total_count} M-Pesa payments`;
 
 	$(page.body).find('.mpx-pagination').html(`
-		<div class="mpx-pagination-meta">Showing ${start}-${end} of ${state.total_count} M-Pesa payments</div>
+		<div class="mpx-pagination-meta">${status}</div>
 		<div class="mpx-pagination-actions">
-			<button class="btn btn-default mpx-pagination-prev" ${state.page <= 1 ? 'disabled' : ''}>Previous</button>
-			<span class="mpx-muted" style="min-width:70px;text-align:center;">Page ${state.page} of ${total_pages}</span>
-			<button class="btn btn-default mpx-pagination-next" ${!state.has_next ? 'disabled' : ''}>Next</button>
+			${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm mpx-pagination-more">Load more</button>' : ''}
 		</div>
 	`);
+
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.mpx-sentinel',
+			root: '.mpx-table-scroll',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_mpesa_transactions(page, state.page + 1),
+		});
+	}
 }
 
 function download_mpesa_transactions(page) {

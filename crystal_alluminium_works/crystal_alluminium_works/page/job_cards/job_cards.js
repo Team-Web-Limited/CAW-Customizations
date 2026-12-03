@@ -29,7 +29,7 @@ frappe.pages['job-cards'].on_page_show = function(wrapper) {
 		page.caw_skip_next_show = false;
 		return;
 	}
-	load_job_cards(page, page.job_cards_page_no || 1);
+	load_job_cards(page, 1);
 };
 
 
@@ -74,14 +74,28 @@ function bind_job_cards_events(page) {
 		}
 	});
 
-	$body.on('click', '.btn-paging', function() {
-		let page_no = cint($(this).attr('data-page') || 1);
-		load_job_cards(page, page_no);
+	$body.on('click', '.jc-list-more', function() {
+		let state = get_job_cards_state(page);
+		load_job_cards(page, state.page + 1);
 	});
 }
 
+function get_job_cards_state(page) {
+	if (!page.job_cards_state) {
+		page.job_cards_state = { page: 1, has_next: false, loading: false, total_count: 0, request_id: 0 };
+	}
+	return page.job_cards_state;
+}
+
+// Lazy loading: 30 job cards at a time; the next 30 are appended as the end of the list scrolls into view.
 function load_job_cards(page, page_no) {
-	page.job_cards_page_no = page_no || 1;
+	page_no = page_no || 1;
+	let state = get_job_cards_state(page);
+	let append = page_no > 1;
+	if (append && (state.loading || !state.has_next)) return;
+	let request_id = ++state.request_id;
+	state.loading = true;
+	state.page = page_no;
 	let $body = $(page.body);
 	let $tbody = $body.find('.jc-list-body');
 	let filters = {
@@ -91,23 +105,43 @@ function load_job_cards(page, page_no) {
 		page_length: 30
 	};
 
-	$tbody.html('<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text-muted);">Loading job cards...</td></tr>');
+	if (append) {
+		render_job_card_pagination(page);
+	} else {
+		state.has_next = false;
+		$tbody.html('<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text-muted);">Loading job cards...</td></tr>');
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_job_cards_page',
 		args: filters,
+		error: function() {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			render_job_card_pagination(page);
+		},
 		callback: function(r) {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
 			let message = r.message || {};
 			let rows = message.rows || [];
+			state.page = message.page || page_no;
+			state.has_next = !!message.has_next;
+			state.total_count = message.total_count || 0;
 
-			if (!rows.length) {
+			if (!rows.length && !append) {
 				$tbody.html('<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text-muted);">No job cards found.</td></tr>');
 				$body.find('.jc-list-pagination').html('');
 				return;
 			}
 
-			$tbody.html(rows.map(row => render_job_card_row(row)).join(''));
-			render_job_card_pagination($body, message);
+			let html = rows.map(row => render_job_card_row(row)).join('');
+			if (append) {
+				$tbody.append(html);
+			} else {
+				$tbody.html(html);
+			}
+			render_job_card_pagination(page);
 		}
 	});
 }
@@ -171,16 +205,27 @@ function get_job_card_status_colors(status) {
 	};
 }
 
-function render_job_card_pagination($body, message) {
-	let html = '';
-	let page_no = cint(message.page || 1);
-	if (page_no > 1) {
-		html += `<button class="btn btn-default btn-sm btn-paging" data-page="${page_no - 1}">Previous</button> `;
+function render_job_card_pagination(page) {
+	let state = get_job_cards_state(page);
+	let shown = $(page.body).find('.jc-list-body tr[data-name]').length;
+	let status = state.loading && shown
+		? 'Loading more job cards...'
+		: `Showing ${shown} of ${state.total_count || 0} job cards`;
+	$(page.body).find('.jc-list-pagination').html(`
+		<div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+			<div style="font-size:13px; color:var(--text-muted);">${status}</div>
+			${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm jc-list-more">Load more</button>' : ''}
+		</div>
+		<div class="jc-list-sentinel" style="height:1px;"></div>
+	`);
+	// The sentinel is re-created on every render, so watch the new one.
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.jc-list-sentinel',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_job_cards(page, state.page + 1),
+		});
 	}
-	if (message.has_next) {
-		html += `<button class="btn btn-default btn-sm btn-paging" data-page="${page_no + 1}">Next</button>`;
-	}
-	$body.find('.jc-list-pagination').html(html);
 }
 
 function get_job_cards_html() {

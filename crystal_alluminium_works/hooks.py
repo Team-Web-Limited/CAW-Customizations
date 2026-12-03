@@ -60,6 +60,8 @@ app_include_js = [
 	# file is not fetched again until the cache runs out. Bump the ?v= on a file when you edit it.
 	"/assets/crystal_alluminium_works/js/workspace_sidebar_accordion.js",
 	"/assets/crystal_alluminium_works/js/caw_approval_badge.js?v=20261206",
+	# Shared infinite-scroll helper for the list pages (Sales Invoices, Quotations, Job Cards, ...).
+	"/assets/crystal_alluminium_works/js/caw_lazy_list.js?v=20261204",
 	# Shared category-aware "add item" modal (ported from Quotation Builder), used by the
 	# Sales Invoice Manager edit-items flow so items get quotation-builder-grade entry & pricing.
 	"/assets/crystal_alluminium_works/js/caw_item_builder.js?v=20261202",

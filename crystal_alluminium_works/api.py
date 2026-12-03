@@ -7423,11 +7423,35 @@ def calculate_ceiling_total(item_code, price_list, quantity):
         "breakdown": breakdown,
     }
 
+MANAGE_ITEMS_PAGE_LENGTH = 30
+
+
+def _items_page_result(rows, page, page_length, total_count):
+    return {
+        "rows": rows,
+        "page": page,
+        "page_length": page_length,
+        "total_count": total_count,
+        "has_next": (page - 1) * page_length + len(rows) < total_count,
+    }
+
+
+def _natural_sort_key(value):
+    """Sort key that orders 'A2' before 'A10' and ignores case, like the page's old browser sort."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", value or "")]
+
+
 @frappe.whitelist()
-def get_items_with_prices(category):
+def get_items_with_prices(category, search=None, page=None, page_length=None):
     """
     Fetches all items in the given category, along with their
     Retail and Wholesale prices.
+
+    With `page` (Manage Items page) the items are filtered by `search` (name, code or product
+    code), sorted by item code and returned one page at a time as
+    {rows, page, page_length, total_count, has_next}; prices and ceiling configuration are
+    looked up for that page only. Without it every item comes back as a list (Quotation
+    Builder, price list).
     """
     storage_category = _get_storage_category(category)
     if storage_category == "Aluminium":
@@ -7477,10 +7501,27 @@ def get_items_with_prices(category):
                 deduped_items[label] = item
         items = list(deduped_items.values())
     
+    paged = page not in (None, "")
+    page_no = max(frappe.utils.cint(page) or 1, 1) if paged else 1
+    page_size = min(max(frappe.utils.cint(page_length) or MANAGE_ITEMS_PAGE_LENGTH, 1), 100)
+    total_count = len(items)
+    if paged:
+        needle = (search or "").strip().lower()
+        if needle:
+            items = [
+                i for i in items
+                if needle in (i.item_name or "").lower()
+                or needle in (i.item_code or "").lower()
+                or needle in (i.get("custom_product_code") or "").lower()
+            ]
+        items.sort(key=lambda i: _natural_sort_key(i.item_code))
+        total_count = len(items)
+        items = items[(page_no - 1) * page_size:page_no * page_size]
+
     # Fetch Item Prices for these items
     item_codes = [i.name for i in items]
     if not item_codes:
-        return []
+        return _items_page_result([], page_no, page_size, total_count) if paged else []
         
     prices = frappe.get_all("Item Price",
         filters={"item_code": ("in", item_codes), "price_list": ("in", ["Retail", "Wholesale", "Special"])},
@@ -7522,7 +7563,7 @@ def get_items_with_prices(category):
                     "item_4": "", "ratio_4": 0.36
                 }
         
-    return items
+    return _items_page_result(items, page_no, page_size, total_count) if paged else items
 
 
 PRICE_LIST_VIEWER_ROLES = ["System Manager", "Sales Admin", "Sales User"]
@@ -11718,10 +11759,29 @@ def _fold_opening_stock(entries, from_date=None, glass=False):
     return [row] + kept
 
 
+STOCK_LEDGER_PAGE_LENGTH = 30
+
+
+def _page_newest_first(entries, page, page_length):
+    """Slice an oldest-first ledger into one newest-first page for the Stock Ledger page's lazy
+    loading. Returns (rows, page, page_length, total_count, has_next)."""
+    page = max(frappe.utils.cint(page) or 1, 1)
+    page_length = min(max(frappe.utils.cint(page_length) or STOCK_LEDGER_PAGE_LENGTH, 1), 100)
+    total = len(entries)
+    start = (page - 1) * page_length
+    newest_first = entries[::-1]
+    rows = newest_first[start:start + page_length]
+    return rows, page, page_length, total, start + len(rows) < total
+
+
 @frappe.whitelist()
-def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, summary_only=False, to_time=None):
+def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, summary_only=False, to_time=None, page=None, page_length=None):
     """Reconstruct a running sheet balance alongside the standard SFT balance by parsing
-    the underlying Purchase Receipts and Stock Entries for a glass item in a warehouse."""
+    the underlying Purchase Receipts and Stock Entries for a glass item in a warehouse.
+
+    With `page` the ledger comes back as one newest-first page of `page_length` rows under "rows"
+    (the running balances are still built from the full history; the per-row Sales Invoice lookups
+    are done for the page only). Without it the whole ledger comes back under "ledger" (export)."""
     if not item_code or not warehouse:
         return []
         
@@ -11891,12 +11951,27 @@ def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, s
 
     total_invoice_sft = sum(e.invoice_sft for e in result)
 
-    # Enrich entries with linked Sales Invoice
-    _attach_sales_invoices_to_entries(result)
-            
     # Also return the final sheet balance for the summary cards
     final_balance = {k: v for k, v in sheet_balance.items() if abs(v) > 0.0001}
-    
+
+    if page not in (None, ""):
+        rows, page, page_length, total_count, has_next = _page_newest_first(result, page, page_length)
+        _attach_sales_invoices_to_entries(rows)
+        return {
+            "rows": rows,
+            "page": page,
+            "page_length": page_length,
+            "total_count": total_count,
+            "has_next": has_next,
+            "final_sheet_balance": final_balance,
+            "final_sft_balance": ledger[-1].qty_after_transaction if ledger else 0,
+            "is_laminated": is_laminated,
+            "total_invoice_sft": total_invoice_sft,
+        }
+
+    # Enrich entries with linked Sales Invoice
+    _attach_sales_invoices_to_entries(result)
+
     return {
         "ledger": result,
         "final_sheet_balance": final_balance,
@@ -11907,26 +11982,50 @@ def get_glass_stock_ledger(item_code, warehouse, from_date=None, to_date=None, s
 
 
 @frappe.whitelist()
-def get_category_stock_balance(item_group=None, warehouse=None):
+def get_category_stock_balance(item_group=None, warehouse=None, search=None, page=None, page_length=None):
     """Return current stock balances for all items in a given Item Group (product category).
     If no item_group is supplied, return balances for ALL items.
     Optionally filter by warehouse.
+
+    With `page` (Stock Ledger page) the balances are filtered by `search` (item code or name) and
+    returned 30 at a time as {rows, page, page_length, total_count, has_next}; the glass sheet
+    balances, the slow part, are only worked out for that page. Without it every balance comes
+    back as a list (Excel export).
     """
+    paged = page not in (None, "")
+    page_no = max(frappe.utils.cint(page) or 1, 1) if paged else 1
+    page_size = min(max(frappe.utils.cint(page_length) or STOCK_LEDGER_PAGE_LENGTH, 1), 100)
+
+    def _empty():
+        return _items_page_result([], page_no, page_size, 0) if paged else []
+
     filters = {"actual_qty": ["!=", 0]}
-    if item_group:
-        items = frappe.get_all("Item", filters={"item_group": item_group}, pluck="name")
+    needle = (search or "").strip()
+    if item_group or (paged and needle):
+        item_filters = {"item_group": item_group} if item_group else {}
+        item_or_filters = None
+        if paged and needle:
+            like = f"%{needle}%"
+            item_or_filters = {"name": ["like", like], "item_name": ["like", like]}
+        items = frappe.get_all("Item", filters=item_filters, or_filters=item_or_filters, pluck="name")
         if not items:
-            return []
+            return _empty()
         filters["item_code"] = ["in", items]
     if warehouse:
         filters["warehouse"] = warehouse
+
+    total_count = 0
+    list_args = {"limit_page_length": 0}
+    if paged:
+        total_count = frappe.db.count("Bin", filters)
+        list_args = {"start": (page_no - 1) * page_size, "page_length": page_size}
 
     bins = frappe.get_all(
         "Bin",
         filters=filters,
         fields=["item_code", "warehouse", "actual_qty", "stock_uom"],
-        order_by="item_code asc",
-        limit_page_length=0
+        order_by="item_code asc, warehouse asc",
+        **list_args
     )
 
     # Enrich with item_name and item_group
@@ -11957,17 +12056,21 @@ def get_category_stock_balance(item_group=None, warehouse=None):
                 b.display_qty = sum(flt(pcs) for pcs in b.sheet_balance.values())
                 b.display_uom = "sheets"
 
-    return bins
+    return _items_page_result(bins, page_no, page_size, total_count) if paged else bins
 
 
 @frappe.whitelist()
-def get_standard_stock_ledger(item_code, warehouse=None, from_date=None, to_date=None):
+def get_standard_stock_ledger(item_code, warehouse=None, from_date=None, to_date=None, page=None, page_length=None):
     """Return chronological Stock Ledger Entry records for any item (non-glass standard view).
     Returns a list of dicts with posting_date, posting_time, voucher_type, voucher_no,
     actual_qty, qty_after_transaction, stock_uom.
+
+    With `page` it returns one newest-first page of `page_length` rows instead (see
+    _page_newest_first) plus the closing balance and the total row count.
     """
     if not item_code:
-        return []
+        return {"rows": [], "page": 1, "page_length": STOCK_LEDGER_PAGE_LENGTH, "total_count": 0,
+                "has_next": False, "current_balance": 0, "uom": ""} if page not in (None, "") else []
 
     filters = {
         "item_code": item_code,
@@ -12002,6 +12105,19 @@ def get_standard_stock_ledger(item_code, warehouse=None, from_date=None, to_date
         if entry.get("voucher_type") == "Stock Reconciliation" and prev_balance is not None and not flt(entry.get("actual_qty")):
             entry["actual_qty"] = balance - prev_balance
         prev_balance = balance
+
+    if page not in (None, ""):
+        rows, page, page_length, total_count, has_next = _page_newest_first(entries, page, page_length)
+        _attach_sales_invoices_to_entries([e for e in rows if not e.get("is_opening")])
+        return {
+            "rows": rows,
+            "page": page,
+            "page_length": page_length,
+            "total_count": total_count,
+            "has_next": has_next,
+            "current_balance": flt(entries[-1].get("qty_after_transaction")) if entries else 0,
+            "uom": (entries[0].get("stock_uom") or "") if entries else "",
+        }
 
     # Enrich entries with linked Sales Invoice
     _attach_sales_invoices_to_entries([e for e in entries if not e.get("is_opening")])

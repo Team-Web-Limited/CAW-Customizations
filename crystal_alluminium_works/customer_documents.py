@@ -494,14 +494,96 @@ def _application_card(doc, is_admin):
     }
 
 
+APPROVALS_PAGE_LENGTH = 30
+APPROVAL_TABS = ("sales", "docs", "ready")
+
+
+def _approval_stage(doc):
+    """Where an open application sits, without building its card (no account summary, no invoice
+    totals): "sales" (Sales still collecting), "accounts" (every document uploaded, Accounts has
+    some to check) or "ready" (all checked, an Admin decides). Same rules as _application_card."""
+    missing = missing_documents(doc)
+    if not missing:
+        return "ready", False
+    with_accounts = False
+    for row in _checklist(doc):
+        d = row.document
+        if row.required and d and d.status == DOC_PENDING:
+            with_accounts = True
+            break
+    due_on = doc.get("custom_documents_due_on")
+    late = bool(due_on) and getdate(due_on) < getdate(nowdate())
+    return ("accounts" if with_accounts else "sales"), late
+
+
+def _approval_buckets():
+    """Names of the open applications by tab, in display order, plus how many Sales ones are late.
+    The three tab counts come from here; only the rows on screen are built into cards."""
+    names = frappe.get_all(
+        "Customer", filters={"custom_account_status": STATUS_PENDING_DOCUMENTS},
+        pluck="name", order_by="custom_documents_due_on asc",
+    ) + _awaiting_admin_names() + collecting_names()
+    buckets = {"sales": [], "ready": []}
+    late = 0
+    for name in names:
+        stage, is_late = _approval_stage(frappe.get_doc("Customer", name))
+        if stage == "ready":
+            buckets["ready"].append(name)
+        else:
+            # "accounts" applications are still listed with Sales in the Step 1 view (the Step 2
+            # view is the document queue), exactly as the page always grouped them.
+            buckets["sales"].append(name)
+            late += 1 if is_late else 0
+    return buckets, late
+
+
 @frappe.whitelist()
-def get_approvals_overview():
-    """Everything the Account Approvals page shows in one call: the open credit applications by
-    stage (with Sales, with Accounts, waiting for an Admin), the documents Accounts has to check,
-    and how many one-time overrides are waiting."""
+def get_approvals_overview(tab=None, page=1, page_length=APPROVALS_PAGE_LENGTH):
+    """Everything the Account Approvals page shows: the open credit applications by stage (with
+    Sales, with Accounts, waiting for an Admin), the documents Accounts has to check, and how many
+    one-time overrides are waiting.
+
+    The page lazy-loads one tab at a time: pass `tab` ("sales", "docs", "ready" or "auto" for the
+    first step with work waiting) and get the three tab counts plus one page of that tab's rows,
+    30 by default. Cards and document rows are built for that page only. Without `tab` everything
+    comes back at once (the old shape)."""
     if not _has_accounts_role():
         frappe.throw("Only Accounts can see account approvals.", frappe.PermissionError)
     is_admin = ADMIN_ROLE in frappe.get_roles()
+    common = {
+        "is_admin": is_admin,
+        "overrides_pending": frappe.db.count("CAW Credit Approval", {"status": "Pending"}),
+        "terms": ACCOUNT_TERMS,
+        "custom_term": CUSTOM_ON_ACCOUNT,
+        "max_on_account_days": MAX_ON_ACCOUNT_DAYS,
+    }
+
+    if tab:
+        page = max(cint(page) or 1, 1)
+        page_length = min(max(cint(page_length) or APPROVALS_PAGE_LENGTH, 1), 100)
+        buckets, late = _approval_buckets()
+        documents = [row for row in _pending_documents()]
+        counts = {"sales": len(buckets["sales"]), "docs": len(documents), "ready": len(buckets["ready"]), "late": late}
+        if tab not in APPROVAL_TABS:
+            tab = next((t for t in ("ready", "docs", "sales") if counts[t]), "ready")
+        start = (page - 1) * page_length
+        if tab == "docs":
+            rows = documents[start:start + page_length]
+            for row in rows:
+                account_pin = frappe.db.get_value("Customer", row["customer"], "tax_id")
+                row["account_pin"] = account_pin
+                row["pin_match"] = (
+                    None if row["document_type"] != KRA_PIN_CERTIFICATE
+                    else bool(row.get("pin_on_document")) and _normalize_pin(row["pin_on_document"]) == _normalize_pin(account_pin)
+                )
+            total = len(documents)
+        else:
+            names = buckets[tab][start:start + page_length]
+            rows = [_application_card(frappe.get_doc("Customer", name), is_admin) for name in names]
+            total = len(buckets[tab])
+        return dict(common, tab=tab, counts=counts, rows=rows, page=page, page_length=page_length,
+                    total_count=total, has_next=start + len(rows) < total)
+
     applications = [
         _application_card(frappe.get_doc("Customer", name), is_admin)
         for name in frappe.get_all(
@@ -512,7 +594,7 @@ def get_approvals_overview():
         _application_card(frappe.get_doc("Customer", name), is_admin)
         for name in _awaiting_admin_names() + collecting_names()
     ]
-    documents = get_document_queue()["documents"]
+    documents = _pending_documents()
     for row in documents:
         account_pin = frappe.db.get_value("Customer", row["customer"], "tax_id")
         row["account_pin"] = account_pin
@@ -520,15 +602,13 @@ def get_approvals_overview():
             None if row["document_type"] != KRA_PIN_CERTIFICATE
             else bool(row.get("pin_on_document")) and _normalize_pin(row["pin_on_document"]) == _normalize_pin(account_pin)
         )
-    return {
-        "is_admin": is_admin,
-        "applications": applications,
-        "documents": documents,
-        "overrides_pending": frappe.db.count("CAW Credit Approval", {"status": "Pending"}),
-        "terms": ACCOUNT_TERMS,
-        "custom_term": CUSTOM_ON_ACCOUNT,
-        "max_on_account_days": MAX_ON_ACCOUNT_DAYS,
-    }
+    return dict(common, applications=applications, documents=documents)
+
+
+def _pending_documents():
+    """Uploaded documents waiting for Accounts, for customers whose required set Sales has fully
+    collected (step 2 opens only then), oldest upload first."""
+    return get_document_queue()["documents"]
 
 
 @frappe.whitelist(methods=["POST"])

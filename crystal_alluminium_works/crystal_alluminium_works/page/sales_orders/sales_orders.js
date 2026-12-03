@@ -26,7 +26,7 @@ frappe.pages['sales-orders'].on_page_show = function(wrapper) {
 		page.caw_skip_next_show = false;
 		return;
 	}
-	load_sales_orders(page, get_sales_orders_state(page).page || 1);
+	load_sales_orders(page, 1);
 };
 
 
@@ -34,7 +34,7 @@ function get_sales_orders_state(page) {
 	if (!page.sales_orders_state) {
 		page.sales_orders_state = {
 			page: 1,
-			page_length: 20
+			page_length: 30
 		};
 	}
 	return page.sales_orders_state;
@@ -62,18 +62,9 @@ function bind_sales_orders_events(page) {
 		}
 	});
 
-	$body.on('click', '.so-list-prev', function() {
+	$body.on('click', '.so-list-more', function() {
 		let state = get_sales_orders_state(page);
-		if (state.page > 1) {
-			load_sales_orders(page, state.page - 1);
-		}
-	});
-
-	$body.on('click', '.so-list-next', function() {
-		let state = get_sales_orders_state(page);
-		if (state.has_next) {
-			load_sales_orders(page, state.page + 1);
-		}
+		load_sales_orders(page, state.page + 1);
 	});
 
 	$body.on('click', '.so-list-row', function() {
@@ -88,7 +79,18 @@ function load_sales_orders(page, page_number) {
 	let state = get_sales_orders_state(page);
 	let $body = $(page.body);
 
-	state.page = page_number || 1;
+	let page_no = page_number || 1;
+	let append = page_no > 1;
+	// Page 1 is a fresh query (filters changed); later pages are appended as the list is scrolled.
+	if (append && (state.loading || !state.has_next)) return;
+	let request_id = state.request_id = (state.request_id || 0) + 1;
+	state.loading = true;
+	state.page = page_no;
+	if (append) {
+		render_sales_orders_pagination(page);
+	} else {
+		state.has_next = false;
+	}
 
 	let filters = {
 		search: $body.find('[data-filter="search"]').val() || '',
@@ -100,18 +102,27 @@ function load_sales_orders(page, page_number) {
 		page_length: state.page_length
 	};
 
-	$body.find('.so-list-body').html(`
-		<tr>
-			<td colspan="5" style="padding:24px; text-align:center; color:var(--text-muted);">
-				Loading sales orders...
-			</td>
-		</tr>
-	`);
+	if (!append) {
+		$body.find('.so-list-body').html(`
+			<tr>
+				<td colspan="5" style="padding:24px; text-align:center; color:var(--text-muted);">
+					Loading sales orders...
+				</td>
+			</tr>
+		`);
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_sales_orders_page',
 		args: filters,
+		error: function() {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			render_sales_orders_pagination(page);
+		},
 		callback: function(r) {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
 			let message = r.message || {};
 			let rows = message.rows || [];
 
@@ -120,14 +131,16 @@ function load_sales_orders(page, page_number) {
 			state.total_count = message.total_count || 0;
 			state.has_next = !!message.has_next;
 
-			render_sales_orders_table(page, rows);
+			render_sales_orders_table(page, rows, append);
 			render_sales_orders_pagination(page);
 		}
 	});
 }
 
-function render_sales_orders_table(page, rows) {
+function render_sales_orders_table(page, rows, append) {
 	let $body = $(page.body).find('.so-list-body');
+
+	if (!rows.length && append) return;
 
 	if (!rows.length) {
 		$body.html(`
@@ -168,26 +181,36 @@ function render_sales_orders_table(page, rows) {
 		`;
 	}).join('');
 
-	$body.html(html);
+	if (append) {
+		$body.append(html);
+	} else {
+		$body.html(html);
+	}
 }
 
 function render_sales_orders_pagination(page) {
 	let state = get_sales_orders_state(page);
-	let start = state.total_count ? ((state.page - 1) * state.page_length) + 1 : 0;
-	let end = Math.min(state.page * state.page_length, state.total_count || 0);
+	let shown = $(page.body).find('.so-list-body tr[data-name]').length;
+	let status = state.loading && shown
+		? 'Loading more sales orders...'
+		: `Showing ${shown} of ${state.total_count || 0} sales orders`;
 
 	$(page.body).find('.so-list-pagination').html(`
 		<div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-			<div style="font-size:13px; color:var(--text-muted);">
-				Showing ${start}-${end} of ${state.total_count || 0} sales orders
-			</div>
-			<div style="display:flex; align-items:center; gap:8px;">
-				<button class="btn btn-default so-list-prev" ${state.page <= 1 ? 'disabled' : ''}>Previous</button>
-				<span style="font-size:13px; color:var(--text-color);">Page ${state.page}</span>
-				<button class="btn btn-default so-list-next" ${!state.has_next ? 'disabled' : ''}>Next</button>
-			</div>
+			<div style="font-size:13px; color:var(--text-muted);">${status}</div>
+			${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm so-list-more">Load more</button>' : ''}
 		</div>
+		<div class="so-list-sentinel" style="height:1px;"></div>
 	`);
+
+	// The sentinel is re-created on every render, so watch the new one.
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.so-list-sentinel',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_sales_orders(page, state.page + 1),
+		});
+	}
 }
 
 function get_sales_orders_html() {

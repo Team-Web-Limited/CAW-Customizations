@@ -42,6 +42,7 @@ frappe.pages['cheque-register'].on_page_load = function (wrapper) {
 				</table>
 			</div>
 			<div class="cr-total"></div>
+			<div class="cr-sentinel" style="height:1px;"></div>
 		</div>
 	`);
 
@@ -74,25 +75,75 @@ function cr_text(value) {
 	return frappe.utils.escape_html(value === null || value === undefined || value === '' ? '-' : String(value));
 }
 
-function load_cheque_register(page) {
+const CR_PAGE_LENGTH = 30;
+
+// Lazy loading: the first 30 cheques load at once and the next 30 are fetched as the end of the
+// table scrolls into view. Search and status changes start again from the first page.
+function load_cheque_register(page, page_no) {
+	page_no = page_no || 1;
+	let append = page_no > 1;
+	let state = page.cr_state = page.cr_state || { loading: false, has_more: false, page: 1, request_id: 0 };
+	if (append && (state.loading || !state.has_more)) return;
+	let request_id = ++state.request_id;
+	state.loading = true;
 	let $body = $(page.body).find('.cr-body');
-	$body.html('<tr><td colspan="7" class="cr-muted" style="text-align:center;padding:20px;">Loading...</td></tr>');
+	if (!append) {
+		state.has_more = false;
+		page.cr_rows = [];
+		$body.html('<tr><td colspan="7" class="cr-muted" style="text-align:center;padding:20px;">Loading...</td></tr>');
+	} else {
+		$(page.body).find('.cr-total').text('Loading more cheques...');
+	}
 	frappe.call({
 		method: 'crystal_alluminium_works.cheque_register.get_cheques',
-		args: { status: page.cr_status, search: $(page.body).find('.cr-search').val() || '' },
+		args: {
+			status: page.cr_status,
+			search: $(page.body).find('.cr-search').val() || '',
+			page: page_no,
+			page_length: CR_PAGE_LENGTH,
+		},
+		error: () => { if (request_id === state.request_id) state.loading = false; },
 		callback: (r) => {
-			let rows = r.message || [];
-			page.cr_rows = rows;
-			if (!rows.length) {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			let message = r.message || {};
+			let rows = message.rows || [];
+			state.page = message.page || page_no;
+			state.has_more = !!message.has_more;
+			if (!append && !rows.length) {
 				$body.html('<tr><td colspan="7" class="cr-muted" style="text-align:center;padding:20px;">No cheques.</td></tr>');
 				$(page.body).find('.cr-total').text('');
 				return;
 			}
-			$body.html(rows.map(cr_row_html).join(''));
-			let total = rows.reduce((sum, row) => sum + flt(row.amount), 0);
-			$(page.body).find('.cr-total').text(`${rows.length} cheque${rows.length === 1 ? '' : 's'} · ${format_currency(total)}`);
+			page.cr_rows = (page.cr_rows || []).concat(rows);
+			let html = rows.map(cr_row_html).join('');
+			if (append) $body.append(html); else $body.html(html);
+			let shown = page.cr_rows.length;
+			let total = message.total_count || shown;
+			$(page.body).find('.cr-total').text(
+				`Showing ${shown} of ${total} cheque${total === 1 ? '' : 's'} \u00b7 ${format_currency(message.total_amount || 0)}`
+			);
+			cr_watch_end(page);
 		}
 	});
+}
+
+// Fetch the next page when the sentinel below the table is near the viewport.
+function cr_watch_end(page) {
+	let state = page.cr_state;
+	let sentinel = $(page.body).find('.cr-sentinel')[0];
+	if (!sentinel) return;
+	if (!page.cr_observer && 'IntersectionObserver' in window) {
+		page.cr_observer = new IntersectionObserver(entries => {
+			if (entries.some(e => e.isIntersecting)) load_cheque_register(page, state.page + 1);
+		}, { rootMargin: '300px 0px' });
+		page.cr_observer.observe(sentinel);
+	}
+	// The observer only fires on a change; re-test after each batch so a tall screen keeps filling.
+	if (state.has_more && !state.loading
+		&& sentinel.getBoundingClientRect().top < (window.innerHeight || 800) + 300) {
+		setTimeout(() => load_cheque_register(page, state.page + 1), 0);
+	}
 }
 
 function cr_row_html(row) {

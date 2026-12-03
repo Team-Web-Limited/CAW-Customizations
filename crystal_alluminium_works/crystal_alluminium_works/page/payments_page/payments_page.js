@@ -170,6 +170,7 @@ async function render_payments_page(page) {
 					</thead>
 					<tbody class="pay-table-body"></tbody>
 				</table>
+				<div class="pay-sentinel" style="height:1px;"></div>
 			</div>
 			<div class="pay-pagination"></div>
 		</div>
@@ -833,18 +834,9 @@ function bind_payments_page_events(page, $body) {
 		}, 350);
 	});
 
-	$body.on('click.paymentsPage', '.pay-pagination-prev', function() {
+	$body.on('click.paymentsPage', '.pay-pagination-more', function() {
 		let state = get_payments_page_state(page);
-		if (state.page > 1) {
-			load_payment_records(page, state.page - 1);
-		}
-	});
-
-	$body.on('click.paymentsPage', '.pay-pagination-next', function() {
-		let state = get_payments_page_state(page);
-		if (state.has_next) {
-			load_payment_records(page, state.page + 1);
-		}
+		load_payment_records(page, state.page + 1);
 	});
 }
 
@@ -859,19 +851,28 @@ function load_payment_records(page, page_number) {
 		return;
 	}
 
-	state.page = page_number || 1;
+	let page_no = page_number || 1;
+	let append = page_no > 1;
+	// Page 1 is a fresh query (filters changed); later pages are appended as the list is scrolled.
+	if (append && (state.loading || !state.has_next)) {
+		return;
+	}
+	state.page = page_no;
 	state.request_serial += 1;
+	state.loading = true;
 	let request_serial = state.request_serial;
 
-	// Only the filters changed (a fresh page-1 load), not just paging within the same result
-	// set — refetch the per-method totals then, not on every Previous/Next click.
-	if (state.page === 1) {
+	if (append) {
+		render_payments_pagination(page);
+	} else {
+		// Only the filters changed (a fresh page-1 load), not just more rows of the same result
+		// set — refetch the per-method totals then, not each time more rows are appended.
+		state.has_next = false;
 		load_payment_method_totals(page);
+		$body.find('.pay-table-body').html(`
+			<tr><td colspan="10" class="pay-muted" style="text-align:center;padding:32px;">Loading payments...</td></tr>
+		`);
 	}
-
-	$body.find('.pay-table-body').html(`
-		<tr><td colspan="10" class="pay-muted" style="text-align:center;padding:32px;">Loading payments...</td></tr>
-	`);
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_payments_page',
@@ -884,40 +885,62 @@ function load_payment_records(page, page_number) {
 			page: state.page,
 			page_length: state.page_length
 		},
+		error: function() {
+			if (request_serial !== state.request_serial) {
+				return;
+			}
+			state.loading = false;
+			render_payments_pagination(page);
+		},
 		callback: function(response) {
 			if (request_serial !== state.request_serial) {
 				return;
 			}
+			state.loading = false;
 
 			let result = response.message || {};
-			state.page = result.page || 1;
+			state.page = result.page || page_no;
 			state.page_length = result.page_length || PAYMENTS_PAGE_LENGTH;
 			state.total_count = result.total_count || 0;
 			state.has_next = !!result.has_next;
 
-			$body.find('.pay-table-body').html(render_payment_record_rows(result.rows || []));
+			if (append) {
+				if ((result.rows || []).length) {
+					$body.find('.pay-table-body').append(render_payment_record_rows(result.rows));
+				}
+			} else {
+				$body.find('.pay-table-body').html(render_payment_record_rows(result.rows || []));
+				$body.find('.pay-table-scroll').scrollTop(0);
+			}
 			render_payments_pagination(page);
-			$body.find('.pay-table-scroll').scrollTop(0);
 		}
 	});
 }
 
 function render_payments_pagination(page) {
 	let state = get_payments_page_state(page);
-	let start = state.total_count ? ((state.page - 1) * state.page_length) + 1 : 0;
-	let end = Math.min(state.page * state.page_length, state.total_count);
-	let total_pages = Math.max(Math.ceil(state.total_count / state.page_length), 1);
+	let shown = state.total_count ? $(page.body).find('.pay-table-body tr').length : 0;
+	let status = state.loading && shown
+		? 'Loading more payments...'
+		: `Showing ${shown} of ${state.total_count} payments`;
 
 	$(page.body).find('.pay-pagination').html(`
 		<div class="pay-pagination-bar">
-			<div class="pay-pagination-meta">Showing ${start}-${end} of ${state.total_count} payments</div>
+			<div class="pay-pagination-meta">${status}</div>
 			<div class="pay-pagination-actions">
-				<button class="btn btn-default pay-pagination-prev" ${state.page <= 1 ? 'disabled' : ''}>Previous</button>
-				<span class="pay-pagination-page">Page ${state.page} of ${total_pages}</span>
-				<button class="btn btn-default pay-pagination-next" ${!state.has_next ? 'disabled' : ''}>Next</button>
+				${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm pay-pagination-more">Load more</button>' : ''}
 			</div>
 		</div>
 	`);
+
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.pay-sentinel',
+			root: '.pay-table-scroll',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_payment_records(page, state.page + 1),
+		});
+	}
 }
 
 function open_create_payment_modal(page) {

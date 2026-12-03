@@ -120,7 +120,9 @@ function render_glass_stock_ledger_page(page) {
 						<tr><td colspan="8" class="gsl-muted" style="text-align:center;padding:32px;">Select an Item and Warehouse to view ledger.</td></tr>
 					</tbody>
 				</table>
+				<div class="gsl-sentinel" style="height:1px;"></div>
 			</div>
+			<div class="gsl-more-bar gsl-muted" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:13px;"></div>
 		</div>
 	</div>
 	`;
@@ -197,7 +199,33 @@ function format_sheets_badges(sheets_dict, type) {
 	return `<div style="display:inline-flex; gap:4px; align-items:center; white-space:nowrap;" title="${frappe.utils.escape_html(title_text)}">${badges.join('')}</div>`;
 }
 
-function load_gsl_records(page) {
+// Lazy loading: the ledger loads 30 rows (newest first) and appends the next 30 as the end of
+// the table scrolls into view. A new search starts again from page 1.
+function gsl_state(page) {
+	if (!page._gsl_state) page._gsl_state = { page: 1, has_next: false, loading: false, request_id: 0, total_count: 0, shown: 0 };
+	return page._gsl_state;
+}
+
+function gsl_refresh_footer(page) {
+	let state = gsl_state(page);
+	let $bar = $(page.body).find('.gsl-more-bar');
+	let status = state.loading && state.shown
+		? 'Loading more transactions...'
+		: `Showing ${state.shown} of ${state.total_count} transactions`;
+	$bar.html(`<span>${status}</span>${state.has_next && !state.loading ? '<button class="btn btn-default btn-sm gsl-load-more">Load more</button>' : ''}`);
+	$bar.find('.gsl-load-more').on('click', () => load_gsl_records(page, state.page + 1));
+	if (window.CAWLazyList) {
+		CAWLazyList.arm(page, {
+			sentinel: '.gsl-sentinel',
+			root: '.gsl-table-scroll',
+			can_load: () => state.has_next && !state.loading,
+			load_next: () => load_gsl_records(page, state.page + 1),
+		});
+	}
+}
+
+function load_gsl_records(page, page_no) {
+	page_no = page_no || 1;
 	let $body = $(page.body);
 	let item_code = page.item_filter.get_value();
 	let warehouse = page.warehouse_filter.get_value();
@@ -214,10 +242,24 @@ function load_gsl_records(page) {
 		return;
 	}
 
-	$body.find('.gsl-table-body').html(`
-		<tr><td colspan="8" class="gsl-muted" style="text-align:center;padding:32px;">Loading ledger...</td></tr>
-	`);
-	$body.find('.gsl-summary').hide();
+	let state = gsl_state(page);
+	let append = page_no > 1;
+	if (append && (state.loading || !state.has_next)) return;
+	state.request_id += 1;
+	let request_id = state.request_id;
+	state.loading = true;
+	state.page = page_no;
+	if (append) {
+		gsl_refresh_footer(page);
+	} else {
+		state.has_next = false;
+		state.shown = 0;
+		$body.find('.gsl-table-body').html(`
+			<tr><td colspan="8" class="gsl-muted" style="text-align:center;padding:32px;">Loading ledger...</td></tr>
+		`);
+		$body.find('.gsl-more-bar').empty();
+		$body.find('.gsl-summary').hide();
+	}
 
 	frappe.call({
 		method: 'crystal_alluminium_works.api.get_glass_stock_ledger',
@@ -225,46 +267,68 @@ function load_gsl_records(page) {
 			item_code: item_code,
 			warehouse: warehouse,
 			from_date: from_date,
-			to_date: to_date
+			to_date: to_date,
+			page: page_no,
+			page_length: 30
+		},
+		error: function() {
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			gsl_refresh_footer(page);
 		},
 		callback: function(response) {
-			let result = response.message || { ledger: [], final_sheet_balance: {}, final_sft_balance: 0 };
-			let ledger = result.ledger;
+			if (request_id !== state.request_id) return;
+			state.loading = false;
+			let result = response.message || { rows: [], final_sheet_balance: {}, final_sft_balance: 0 };
+			let ledger = result.rows || [];
+			state.page = result.page || page_no;
+			state.has_next = !!result.has_next;
+			state.total_count = result.total_count || 0;
+			state.shown = (append ? state.shown : 0) + ledger.length;
+			if (!append) state.is_laminated = !!result.is_laminated;
+			let is_laminated = !!state.is_laminated;
 			
-			// Render Summary Cards
-			let summary_html = `
-				<div class="gsl-summary-card">
-					<div class="gsl-summary-label">Total SFT Balance</div>
-					<div class="gsl-summary-value">${format_number(result.final_sft_balance, null, 2)}</div>
-				</div>
-				<div class="gsl-summary-card">
-					<div class="gsl-summary-label">Total Invoice SFT</div>
-					<div class="gsl-summary-value">${format_number(result.total_invoice_sft || 0, null, 2)}</div>
-				</div>
-			`;
+			if (!append) {
+				// Render Summary Cards
+				let summary_html = `
+					<div class="gsl-summary-card">
+						<div class="gsl-summary-label">Total SFT Balance</div>
+						<div class="gsl-summary-value">${format_number(result.final_sft_balance, null, 2)}</div>
+					</div>
+					<div class="gsl-summary-card">
+						<div class="gsl-summary-label">Total Invoice SFT</div>
+						<div class="gsl-summary-value">${format_number(result.total_invoice_sft || 0, null, 2)}</div>
+					</div>
+				`;
 			
-			if (!result.is_laminated) {
-				if (Object.keys(result.final_sheet_balance).length > 0) {
-					for (let [size, pcs] of Object.entries(result.final_sheet_balance)) {
+				if (!result.is_laminated) {
+					if (Object.keys(result.final_sheet_balance).length > 0) {
+						for (let [size, pcs] of Object.entries(result.final_sheet_balance)) {
+							summary_html += `
+								<div class="gsl-summary-card">
+									<div class="gsl-summary-label">Size ${frappe.utils.escape_html(size)}</div>
+									<div class="gsl-summary-value">${pcs} pcs</div>
+								</div>
+							`;
+						}
+					} else {
 						summary_html += `
 							<div class="gsl-summary-card">
-								<div class="gsl-summary-label">Size ${frappe.utils.escape_html(size)}</div>
-								<div class="gsl-summary-value">${pcs} pcs</div>
+								<div class="gsl-summary-label">Physical Sheets</div>
+								<div class="gsl-summary-value gsl-muted">0 pcs</div>
 							</div>
 						`;
 					}
-				} else {
-					summary_html += `
-						<div class="gsl-summary-card">
-							<div class="gsl-summary-label">Physical Sheets</div>
-							<div class="gsl-summary-value gsl-muted">0 pcs</div>
-						</div>
-					`;
 				}
-			}
-			$body.find('.gsl-summary').html(summary_html).show();
+				$body.find('.gsl-summary').html(summary_html).show();
 			
+			}
+
 			// Render Table
+			if (ledger.length === 0 && append) {
+				gsl_refresh_footer(page);
+				return;
+			}
 			if (ledger.length === 0) {
 				$body.find('.gsl-table-body').html(`
 					<tr><td colspan="8" class="gsl-muted" style="text-align:center;padding:32px;">No ledger entries found for this item and warehouse.</td></tr>
@@ -272,7 +336,7 @@ function load_gsl_records(page) {
 				return;
 			}
 			
-			let rows_html = [...ledger].reverse().map(row => {
+			let rows_html = ledger.map(row => {
 				let date_str = row.posting_date ? frappe.datetime.str_to_user(row.posting_date || '') : '';
 				if (row.posting_time && date_str) {
 					date_str += ' ' + row.posting_time;
@@ -299,7 +363,7 @@ function load_gsl_records(page) {
 						<td style="text-align:right;font-weight:600;">${format_number(row.qty_after_transaction, null, 2)}</td>
 				`;
 				
-				if (!result.is_laminated) {
+				if (!is_laminated) {
 					row_html += `
 						<td>${format_sheets_badges(row.sheets_in, 'in')}</td>
 						<td>${format_sheets_badges(row.sheets_out, 'out')}</td>
@@ -318,7 +382,7 @@ function load_gsl_records(page) {
 					<th style="text-align:right;">Invoice SFT</th>
 					<th style="text-align:right;">Balance (SFT)</th>
 			`;
-			if (!result.is_laminated) {
+			if (!is_laminated) {
 				headers_html += `
 					<th>Sheets In</th>
 					<th>Sheets Out</th>
@@ -327,8 +391,14 @@ function load_gsl_records(page) {
 			}
 			headers_html += `</tr>`;
 			
-			$body.find('.gsl-table thead').html(headers_html);
-			$body.find('.gsl-table-body').html(rows_html);
+			if (append) {
+				$body.find('.gsl-table-body').append(rows_html);
+			} else {
+				$body.find('.gsl-table thead').html(headers_html);
+				$body.find('.gsl-table-body').html(rows_html);
+				$body.find('.gsl-table-scroll').scrollTop(0);
+			}
+			gsl_refresh_footer(page);
 		}
 	});
 }
