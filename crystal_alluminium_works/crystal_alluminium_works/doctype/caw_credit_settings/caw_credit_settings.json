@@ -6,6 +6,7 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
+  "enforce_credit_controls",
   "new_invoice_customer_term",
   "admin_approval_threshold",
   "documents_section",
@@ -13,6 +14,13 @@
   "reference_required_above"
  ],
  "fields": [
+  {
+   "default": "0",
+   "description": "Off: Invoice Customers release goods on credit freely, as before account controls, whatever their term, limit or application status. Cash Customers still take only what they have paid for, and an account On hold is still stopped. On: terms, limits and credit applications are enforced at Create Job Card, Release and Invoice.",
+   "fieldname": "enforce_credit_controls",
+   "fieldtype": "Check",
+   "label": "Enforce Credit Controls"
+  },
   {
    "default": "Payment must clear",
    "description": "New invoice customers start on this term until Accounts assigns one.",
@@ -50,7 +58,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-10-14 14:00:00.000000",
+ "modified": "2026-12-04 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Crystal Alluminium Works",
  "name": "CAW Credit Settings",

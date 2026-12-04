@@ -156,6 +156,15 @@ def get_settings():
     )
 
 
+def credit_controls_enforced():
+    """CAW Credit Settings > Enforce Credit Controls. Off (the default until the credit feature is
+    in use): Invoice Customers release on credit freely, as they did before account controls, and
+    no limit, overdue or application status stops them. An account On hold is stopped either way."""
+    if not frappe.db.exists("DocType", "CAW Credit Settings"):
+        return False
+    return bool(cint(frappe.get_cached_doc("CAW Credit Settings").get("enforce_credit_controls")))
+
+
 def get_customer_term(customer, job_card=None):
     """The term a piece of work runs on: the job card's own (stamped when it was created, or set
     for that one job by Accounts), else the customer's. Cash customers are always on Payment must
@@ -376,6 +385,8 @@ def assert_credit_ok(customer, checkpoint, extra_amount=0, quotation=None, job_c
             "Account on hold",
         )
 
+    if not credit_controls_enforced():
+        return
     term = get_customer_term(customer, job_card)
     if not check_limit or values.custom_customer_billing_type != "Invoice Customer" or not is_on_account(term):
         return
@@ -602,6 +613,9 @@ def get_account_summary(customer):
         documents_complete,
         summary.get("overdue"),
     )
+    summary["credit_controls_enforced"] = credit_controls_enforced()
+    if is_invoice and not summary["credit_controls_enforced"] and stored.get("custom_account_status") != STATUS_ON_HOLD:
+        summary["status_label"], summary["status_tone"] = "On credit (controls off)", "blue"
     summary["can_approve_account"] = ADMIN_ROLE in frappe.get_roles()
     summary["application_pending"] = application_pending
     # Documents all checked but never formally applied: the Admin can approve it straight away.

@@ -5488,12 +5488,17 @@ def _assert_release_allowed(job_card, invoice):
     from crystal_alluminium_works.credit_control import (
         CHECKPOINT_RELEASE,
         assert_credit_ok,
+        credit_controls_enforced,
         get_customer_term,
         is_on_account,
         parse_term,
     )
 
     _assert_cash_release_within_paid(job_card, invoice)
+    if job_card.payment_mode != "Cash Customer" and not credit_controls_enforced():
+        # Credit controls switched off (CAW Credit Settings): Invoice Customers release freely,
+        # whatever term, limit or application status their account shows.
+        return
 
     short, paid, released, this_release = _release_shortfall(job_card, invoice)
     term = get_customer_term(job_card.customer, job_card.name)
